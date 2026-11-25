@@ -313,6 +313,7 @@ func SetApiRouter(router *gin.Engine) {
 			sandboxSelfRoute.PUT("/token/self", controller.UpdateSandboxTokenSelf)
 			sandboxSelfRoute.DELETE("/token/self", controller.DeleteSandboxTokenSelf)
 			sandboxSelfRoute.GET("/log/self", controller.GetSandboxLogSelf)
+			sandboxSelfRoute.GET("/usage/token/", middleware.DisableCache(), controller.GetSandboxTokenUsage)
 		}
 
 		usageRoute := apiRouter.Group("/usage")

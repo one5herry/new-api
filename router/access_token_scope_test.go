@@ -74,6 +74,7 @@ var accessTokenExemptRoutes = []string{
 	"PUT /api/sandbox/token/self",
 	"DELETE /api/sandbox/token/self",
 	"GET /api/sandbox/log/self",
+	"GET /api/sandbox/usage/token/",
 
 	// Dedicated sandbox shared-secret authentication.
 	"POST /api/sandbox/organizations",

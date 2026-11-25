@@ -1,6 +1,6 @@
 ## 沙盒组织与 API Key 接口文档
 
-本文档定义 5 个沙盒相关接口，并附带联调测试 `curl` 示例。
+本文档定义 6 个沙盒相关接口，并附带联调测试 `curl` 示例。
 
 ### 设计范围
 
@@ -14,7 +14,7 @@
 
 - Base URL：`https://hk.apitoken.ai`
 - 固定请求头：`X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf`
-- 当前实现中，这 5 个沙盒接口不受应用内请求限流影响
+- 当前实现中，这 6 个沙盒接口不受应用内请求限流影响
 
 ### 鉴权约定
 
@@ -33,7 +33,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 
 #### 2. 自助接口：当前 Key 自己调用自己
 
-用于接口 `2`、`4` 和 `5`。
+用于接口 `2`、`4`、`5` 和 `6`。
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
@@ -42,8 +42,8 @@ Authorization: Bearer sk-xxxxxxxx
 说明：
 
 - 使用当前目标 Key 自己鉴权
-- 后端实现应使用 `TokenAuthReadOnly`
-- 因此即使 Key 已过期、耗尽或被禁用，仍可调用接口 `2` 完成恢复
+- 后端使用 `SandboxTokenAuthReadOnly`，并校验当前 Key 存在沙盒组织关联
+- 即使 Key 已过期、耗尽或被禁用，仍可调用接口 `2` 完成恢复，也可调用接口 `6` 查询余额
 - 但若所属用户 `sandbox` 被禁用，则接口仍不可用
 
 ### 数据表设计
@@ -632,6 +632,84 @@ curl "https://hk.apitoken.ai/api/sandbox/log/self?log_start_timestamp=1780675200
 
 ---
 
+## 6. API Key 余额查询接口
+
+当前沙盒 Key 查询自己的剩余额度与累计已用额度，金额统一以 USD 返回。对应通用接口 `GET /api/usage/token/`，金额字段增加 `_usd` 后缀以明确单位。
+
+### 请求
+
+```http
+GET /api/sandbox/usage/token/
+```
+
+### 鉴权方式
+
+```http
+Authorization: Bearer sk-xxxxxxxx
+```
+
+不需要请求体或 Query 参数，不接受指定其他 Key 的查询。
+
+### 处理规则
+
+- 只返回当前鉴权 Key 的额度，不返回 `sandbox` 用户的账户余额或同组织其他 Key 的额度
+- 仅限存在沙盒组织关联的 Key，普通 Key 不可调用
+- 已过期、额度耗尽或被禁用的 Key 仍可查询；已删除的 Key 或所属用户被禁用时不可查询
+- 查询不会修改额度、有效期或 Key 状态，也不会自动恢复 Key
+- 金额按运行时 `QuotaPerUnit` 配置换算：`amount_usd = internal_quota / QuotaPerUnit`
+- `total_granted_usd` 为当前剩余额度加累计已用额度，不代表历史累计充值金额；接口 `2` 覆盖剩余额度后，合计额度也随之变化
+- 与通用接口一致，`expires_at` 为 Unix 秒，`0` 表示永久有效；其他沙盒接口的 `expired_time` 使用 `-1` 表示永久有效
+
+### 成功响应示例
+
+```json
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "object": "token_usage",
+    "name": "org-123456-20260608153045",
+    "total_granted_usd": 5.0,
+    "total_used_usd": 1.75,
+    "total_available_usd": 3.25,
+    "unlimited_quota": false,
+    "model_limits": {},
+    "model_limits_enabled": false,
+    "expires_at": 0
+  }
+}
+```
+
+### 字段说明
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| object | string | 固定为 `token_usage` |
+| name | string | Key 名称 |
+| total_granted_usd | number | 剩余额度加累计已用额度，单位 USD |
+| total_used_usd | number | 累计已用额度，单位 USD |
+| total_available_usd | number | 当前剩余额度，单位 USD |
+| unlimited_quota | boolean | 是否为无限额度；沙盒创建的 Key 固定为 `false` |
+| model_limits | object | 模型限制映射，模型名为键，布尔值为值 |
+| model_limits_enabled | boolean | 是否启用模型限制 |
+| expires_at | int64 | 过期时间，Unix 秒；`0` 表示永久有效 |
+
+### 错误场景
+
+- `Authorization` 缺失或 Key 无效
+- 当前 Key 已删除
+- 当前 Key 不是沙盒 Key
+- `sandbox` 用户被禁用
+
+### 请求示例
+
+```bash
+curl "https://hk.apitoken.ai/api/sandbox/usage/token/" \
+  -H "Authorization: Bearer sk-xxxxxxxx"
+```
+
+---
+
 ## 测试 Curl 汇总
 
 建议先准备环境变量：
@@ -727,6 +805,13 @@ curl "$BASE_URL/api/sandbox/log/self?log_start_timestamp=1780675200&log_end_time
   -H "Authorization: Bearer $SANDBOX_KEY"
 ```
 
+### 8. 查询当前 Key 的余额（USD）
+
+```bash
+curl "$BASE_URL/api/sandbox/usage/token/" \
+  -H "Authorization: Bearer $SANDBOX_KEY"
+```
+
 ---
 
 ## 当前实现说明
@@ -740,6 +825,7 @@ curl "$BASE_URL/api/sandbox/log/self?log_start_timestamp=1780675200&log_end_time
 | Key 创建   | `POST`   | `/api/sandbox/organizations/:organization_id/tokens` | `X-Sandbox-Secret`             |
 | Key 删除   | `DELETE` | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` |
 | Key 日志查询 | `GET`    | `/api/sandbox/log/self`                              | `Authorization: Bearer sk-...` |
+| Key 余额查询 | `GET`    | `/api/sandbox/usage/token/`                          | `Authorization: Bearer sk-...` |
 
 ### 关键业务语义
 
@@ -750,3 +836,4 @@ curl "$BASE_URL/api/sandbox/log/self?log_start_timestamp=1780675200&log_end_time
 - 接口 `4` 删除当前 Key 自己
 - 接口 `5` 只查当前 Key 自己的消费日志
 - 接口 `5` 支持独立的明细时间段和总用量统计时间段
+- 接口 `6` 只查当前 Key 自己的余额与累计已用额度，金额单位为 USD

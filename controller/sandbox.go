@@ -378,6 +378,32 @@ func UpdateSandboxTokenSelf(c *gin.Context) {
 	})
 }
 
+func GetSandboxTokenUsage(c *gin.Context) {
+	token, err := getCurrentSandboxToken(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	expiresAt := token.ExpiredTime
+	if expiresAt == -1 {
+		expiresAt = 0
+	}
+	availableUSD := common.QuotaToUSD(int64(token.RemainQuota))
+	usedUSD := common.QuotaToUSD(int64(token.UsedQuota))
+	common.ApiSuccess(c, gin.H{
+		"object":               "token_usage",
+		"name":                 token.Name,
+		"total_granted_usd":    availableUSD + usedUSD,
+		"total_used_usd":       usedUSD,
+		"total_available_usd":  availableUSD,
+		"unlimited_quota":      token.UnlimitedQuota,
+		"model_limits":         token.GetModelLimitsMap(),
+		"model_limits_enabled": token.ModelLimitsEnabled,
+		"expires_at":           expiresAt,
+	})
+}
+
 func DeleteSandboxTokenSelf(c *gin.Context) {
 	token, err := getCurrentSandboxToken(c)
 	if err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,6 +148,7 @@ func newSandboxTestRouter() *gin.Engine {
 		selfRoute.PUT("/token/self", UpdateSandboxTokenSelf)
 		selfRoute.DELETE("/token/self", DeleteSandboxTokenSelf)
 		selfRoute.GET("/log/self", GetSandboxLogSelf)
+		selfRoute.GET("/usage/token/", middleware.DisableCache(), GetSandboxTokenUsage)
 	}
 
 	return router
@@ -306,6 +308,110 @@ func TestSandboxOrganizationAndTokenCreation(t *testing.T) {
 		Where("sandbox_organization_id = ?", organization.ID).
 		Count(&relationCount).Error)
 	require.Equal(t, int64(3), relationCount)
+}
+
+func TestSandboxTokenUsage(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	seedSandboxUser(t)
+	createSandboxOrganizationForTest(t, router, "org-usage")
+	otherToken := createSandboxTokenForTest(t, router, "org-usage", gin.H{})
+	originalQuotaPerUnit := common.QuotaPerUnit
+	t.Cleanup(func() { common.QuotaPerUnit = originalQuotaPerUnit })
+	now := common.GetTimestamp()
+
+	for _, tc := range []struct {
+		name         string
+		quotaPerUnit float64
+		status       int
+		expiresAt    int64
+		remainQuota  int
+		usedQuota    int
+		availableUSD float64
+		usedUSD      float64
+	}{
+		{"enabled", 500000, common.TokenStatusEnabled, now + 3600, 1625000, 875000, 3.25, 1.75},
+		{"perpetual with custom conversion", 1000000, common.TokenStatusEnabled, -1, 3250000, 1750000, 3.25, 1.75},
+		{"expired", 500000, common.TokenStatusExpired, now - 60, 625000, 375000, 1.25, 0.75},
+		{"exhausted", 500000, common.TokenStatusExhausted, -1, 0, 2500000, 0, 5},
+		{"disabled", 500000, common.TokenStatusDisabled, -1, 500000, 2000000, 1, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.QuotaPerUnit = tc.quotaPerUnit
+			tokenData := createSandboxTokenForTest(t, router, "org-usage", gin.H{})
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", tokenData.TokenID).
+				Updates(map[string]any{
+					"status": tc.status, "expired_time": tc.expiresAt,
+					"remain_quota": tc.remainQuota, "used_quota": tc.usedQuota,
+					"model_limits_enabled": true, "model_limits": "gpt-4o",
+				}).Error)
+			before, err := model.GetTokenById(tokenData.TokenID)
+			require.NoError(t, err)
+
+			// A caller-supplied token ID must not change which key is queried.
+			recorder := performSandboxRequest(t, router, http.MethodGet,
+				fmt.Sprintf("/api/sandbox/usage/token/?token_id=%d", otherToken.TokenID), nil,
+				map[string]string{"Authorization": "Bearer " + tokenData.Key})
+			require.Equal(t, http.StatusOK, recorder.Code)
+			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+			response := decodeSandboxResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+			var data map[string]any
+			require.NoError(t, common.Unmarshal(response.Data, &data))
+			expiresAt := tc.expiresAt
+			if expiresAt == -1 {
+				expiresAt = 0
+			}
+			assert.Equal(t, map[string]any{
+				"object": "token_usage", "name": tokenData.Name,
+				"total_granted_usd": tc.availableUSD + tc.usedUSD,
+				"total_used_usd":    tc.usedUSD, "total_available_usd": tc.availableUSD,
+				"unlimited_quota": false, "model_limits_enabled": true,
+				"model_limits": map[string]any{"gpt-4o": true}, "expires_at": float64(expiresAt),
+			}, data)
+			after, err := model.GetTokenById(tokenData.TokenID)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "usage queries must not recover or modify the key")
+		})
+	}
+}
+
+func TestSandboxTokenUsageAccess(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	user := seedSandboxUser(t)
+	createSandboxOrganizationForTest(t, router, "org-usage-access")
+	deletedToken := createSandboxTokenForTest(t, router, "org-usage-access", gin.H{})
+	require.NoError(t, model.DeleteTokenById(deletedToken.TokenID, user.Id))
+	tokenData := createSandboxTokenForTest(t, router, "org-usage-access", gin.H{})
+	ordinaryToken := model.Token{
+		UserId: user.Id, Key: strings.Repeat("a", 48), Status: common.TokenStatusEnabled,
+		Name: "unassociated-key", ExpiredTime: -1,
+	}
+	require.NoError(t, model.DB.Create(&ordinaryToken).Error)
+
+	for _, tc := range []struct {
+		name       string
+		headers    map[string]string
+		userStatus int
+		statusCode int
+	}{
+		{"missing key", nil, common.UserStatusEnabled, http.StatusUnauthorized},
+		{"invalid key", map[string]string{"Authorization": "Bearer sk-invalid"}, common.UserStatusEnabled, http.StatusUnauthorized},
+		{"secret cannot replace key", map[string]string{"X-Sandbox-Secret": common.SandboxSecret}, common.UserStatusEnabled, http.StatusUnauthorized},
+		{"non-sandbox key", map[string]string{"Authorization": "Bearer sk-" + ordinaryToken.Key}, common.UserStatusEnabled, http.StatusOK},
+		{"deleted key", map[string]string{"Authorization": "Bearer " + deletedToken.Key}, common.UserStatusEnabled, http.StatusUnauthorized},
+		{"disabled user", map[string]string{"Authorization": "Bearer " + tokenData.Key}, common.UserStatusDisabled, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("status", tc.userStatus).Error)
+			recorder := performSandboxRequest(t, router, http.MethodGet, "/api/sandbox/usage/token/", nil, tc.headers)
+			require.Equal(t, tc.statusCode, recorder.Code)
+			response := decodeSandboxResponse(t, recorder)
+			assert.False(t, response.Success)
+			assert.Empty(t, response.Data, "denied requests must not expose usage")
+		})
+	}
 }
 
 func TestSandboxTokenSelfLifecycleAndLogs(t *testing.T) {
