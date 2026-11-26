@@ -197,6 +197,13 @@ func UpdateOption(c *gin.Context) {
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
+	if option.Key == system_setting.GroupIPFilterOptionKey {
+		if _, err := system_setting.ParseGroupIPFilterPolicy(option.Value.(string)); err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+	}
+
 	switch option.Key {
 	case "relay_alert_setting.enabled", "relay_alert_setting.aggregation_window_minutes", "relay_alert_setting.rules", "relay_alert_setting.feishu_webhook_url", "relay_alert_setting.feishu_secret":
 		common.ApiErrorMsg(c, "请求异常告警配置请使用专用接口修改")

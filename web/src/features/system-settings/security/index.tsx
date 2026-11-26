@@ -25,6 +25,8 @@ import {
 } from './section-registry.tsx'
 
 const defaultSecuritySettings: SecuritySettings = {
+  'group_ip_filter.policy':
+    '{"enabled":false,"mode":"whitelist","groups":[],"ip_list":[]}',
   ModelRequestRateLimitEnabled: false,
   ModelRequestRateLimitCount: 0,
   ModelRequestRateLimitSuccessCount: 1000,
@@ -35,6 +37,10 @@ const defaultSecuritySettings: SecuritySettings = {
   SensitiveWords: '',
   'fetch_setting.enable_ssrf_protection': true,
   'fetch_setting.allow_private_ip': false,
+  'fetch_setting.domain_filter_groups_enabled': false,
+  'fetch_setting.domain_filter_groups': [],
+  'fetch_setting.ip_filter_groups_enabled': false,
+  'fetch_setting.ip_filter_groups': [],
   'fetch_setting.domain_filter_mode': false,
   'fetch_setting.ip_filter_mode': false,
   'fetch_setting.domain_list': [],

@@ -21,8 +21,16 @@ import { SSRFSection } from '../request-limits/ssrf-section'
 import { TokenLimitSection } from '../request-limits/token-limit-section'
 import type { SecuritySettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { GroupIPFilterSection } from './group-ip-filter-section'
 
 const SECURITY_SECTIONS = [
+  {
+    id: 'inbound-ip',
+    titleKey: 'Inbound IP Filtering',
+    build: (settings: SecuritySettings) => (
+      <GroupIPFilterSection value={settings['group_ip_filter.policy']} />
+    ),
+  },
   {
     id: 'rate-limit',
     titleKey: 'Rate Limiting',
@@ -51,6 +59,14 @@ const SECURITY_SECTIONS = [
             settings['fetch_setting.enable_ssrf_protection'],
           'fetch_setting.allow_private_ip':
             settings['fetch_setting.allow_private_ip'],
+          'fetch_setting.domain_filter_groups_enabled':
+            settings['fetch_setting.domain_filter_groups_enabled'],
+          'fetch_setting.domain_filter_groups':
+            settings['fetch_setting.domain_filter_groups'],
+          'fetch_setting.ip_filter_groups_enabled':
+            settings['fetch_setting.ip_filter_groups_enabled'],
+          'fetch_setting.ip_filter_groups':
+            settings['fetch_setting.ip_filter_groups'],
           'fetch_setting.domain_filter_mode':
             settings['fetch_setting.domain_filter_mode'],
           'fetch_setting.ip_filter_mode':

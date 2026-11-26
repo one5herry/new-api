@@ -13,11 +13,13 @@ const (
 	MsgTokenNotProvided       = "token.not_provided"
 	MsgTokenStatusUnavailable = "token.status_unavailable"
 
-	MsgAuthClientIPUnresolved     = "auth.client_ip_unresolved"
-	MsgAuthTokenIPNotAllowed      = "auth.token_ip_not_allowed"
-	MsgAuthTokenGroupForbidden    = "auth.token_group_forbidden"
-	MsgAuthTokenGroupDeprecated   = "auth.token_group_deprecated"
-	MsgAuthChannelSelectForbidden = "auth.channel_select_forbidden"
+	MsgAuthClientIPUnresolved       = "auth.client_ip_unresolved"
+	MsgAuthTokenIPNotAllowed        = "auth.token_ip_not_allowed"
+	MsgAuthGroupIPNotAllowed        = "auth.group_ip_not_allowed"
+	MsgAuthGroupIPFilterUnavailable = "auth.group_ip_filter_unavailable"
+	MsgAuthTokenGroupForbidden      = "auth.token_group_forbidden"
+	MsgAuthTokenGroupDeprecated     = "auth.token_group_deprecated"
+	MsgAuthChannelSelectForbidden   = "auth.channel_select_forbidden"
 
 	MsgRateLimitReached      = "rate_limit.reached"
 	MsgRateLimitTotalReached = "rate_limit.total_reached"
@@ -47,6 +49,7 @@ const (
 	MsgRelayRetryGetChannelFailed        = "relay.retry_get_channel_failed"
 	MsgRelayRetryNoAvailableChannel      = "relay.retry_no_available_channel"
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"
+	MsgRelayClaudeCodeOnly               = "relay.claude_code_only"
 )
 
 // Emails and the name of the token created at registration, in the

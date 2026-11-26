@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
 )
 
 type ssrfResolver interface {
@@ -34,8 +36,32 @@ type ssrfProtectedRoundTripper struct {
 	transports map[string]*http.Transport
 }
 
-func currentFetchProtection() (*common.SSRFProtection, bool, error) {
-	fetchSetting := system_setting.GetFetchSetting()
+type fetchTokenGroupKey struct{}
+
+// FetchRequestContext snapshots the token's configured group before asynchronous
+// HTTP work. Auto routing does not change it; an unset token group uses the user group.
+func FetchRequestContext(c *gin.Context) context.Context {
+	if c == nil {
+		return context.Background()
+	}
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	group := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
+	if group == "" {
+		group = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	return context.WithValue(ctx, fetchTokenGroupKey{}, group)
+}
+
+func fetchSettingForContext(ctx context.Context) system_setting.FetchSetting {
+	group, _ := ctx.Value(fetchTokenGroupKey{}).(string)
+	return system_setting.GetFetchSetting().ForTokenGroup(group)
+}
+
+func fetchProtectionForContext(ctx context.Context) (*common.SSRFProtection, bool, error) {
+	fetchSetting := fetchSettingForContext(ctx)
 	if !fetchSetting.EnableSSRFProtection {
 		return nil, false, nil
 	}
@@ -74,9 +100,6 @@ func newProtectedFetchHTTPClientWithProxy(resolver ssrfResolver, dialContext fun
 		}
 		dialContext = netDialer.DialContext
 	}
-	if getProtection == nil {
-		getProtection = currentFetchProtection
-	}
 	if proxy == nil {
 		proxy = http.ProxyFromEnvironment
 	}
@@ -101,7 +124,7 @@ func (t *ssrfProtectedRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("invalid request")
 	}
-	if err := ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
+	if err := ValidateSSRFProtectedFetchURL(req.URL.String(), req.Context()); err != nil {
 		return nil, err
 	}
 
@@ -168,7 +191,14 @@ func (t *ssrfProtectedRoundTripper) newTransport(proxyURL *url.URL) *http.Transp
 }
 
 func (d *protectedFetchDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	protection, enabled, err := d.getProtection()
+	var protection *common.SSRFProtection
+	var enabled bool
+	var err error
+	if d.getProtection != nil {
+		protection, enabled, err = d.getProtection()
+	} else {
+		protection, enabled, err = fetchProtectionForContext(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

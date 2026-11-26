@@ -21,7 +21,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpguts"
 )
@@ -217,7 +216,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
-	if err := validateTaskMediaURL(rawURL, proxy); err != nil {
+	if err := service.ValidateSSRFProtectedFetchURL(rawURL, service.FetchRequestContext(c)); err != nil {
 		return &taskMediaProxyError{
 			status: http.StatusBadGateway, code: "artifact_request_rejected",
 			message: "Artifact request was rejected", err: err,
@@ -238,7 +237,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		client = http.DefaultClient
 	}
 
-	req, err := http.NewRequestWithContext(c.Request.Context(), method, parsedURL.String(), bytes.NewReader(descriptor.Body))
+	req, err := http.NewRequestWithContext(service.FetchRequestContext(c), method, parsedURL.String(), bytes.NewReader(descriptor.Body))
 	if err != nil {
 		return &taskMediaProxyError{
 			status: http.StatusInternalServerError, code: "artifact_internal_error",
@@ -409,7 +408,7 @@ func taskMediaRedirectClient(base *http.Client, proxy string, c *gin.Context, cl
 			req.URL.Host == "" || req.URL.User != nil || req.URL.Fragment != "" {
 			return fmt.Errorf("%w: invalid redirect URL", errTaskMediaRequestRejected)
 		}
-		if err := validateTaskMediaURL(req.URL.String(), proxy); err != nil {
+		if err := service.ValidateSSRFProtectedFetchURL(req.URL.String(), req.Context()); err != nil {
 			return fmt.Errorf("%w: %v", errTaskMediaRequestRejected, err)
 		}
 		if isSelfTaskMediaURL(c, req.URL) {
@@ -432,24 +431,6 @@ func taskMediaRedirectClient(base *http.Client, proxy string, c *gin.Context, cl
 		return nil
 	}
 	return &cloned
-}
-
-func validateTaskMediaURL(rawURL, proxy string) error {
-	if proxy == "" {
-		return service.ValidateSSRFProtectedFetchURL(rawURL)
-	}
-	fetchSetting := system_setting.GetFetchSetting()
-	return common.ValidateURLWithFetchSetting(
-		rawURL,
-		fetchSetting.EnableSSRFProtection,
-		fetchSetting.AllowPrivateIp,
-		fetchSetting.DomainFilterMode,
-		fetchSetting.IpFilterMode,
-		fetchSetting.DomainList,
-		fetchSetting.IpList,
-		fetchSetting.AllowedPorts,
-		fetchSetting.ApplyIPFilterForDomain,
-	)
 }
 
 func sameTaskMediaOrigin(left, right *url.URL) bool {

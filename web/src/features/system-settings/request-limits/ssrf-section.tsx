@@ -17,12 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
+import { ErrorState } from '@/components/error-state'
+import { MultiSelect } from '@/components/multi-select'
 import {
   Form,
   FormControl,
@@ -43,6 +46,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { getGroups } from '@/features/users/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
   SettingsForm,
@@ -57,6 +62,10 @@ const ssrfSchema = z.object({
   fetch_setting: z.object({
     enable_ssrf_protection: z.boolean(),
     allow_private_ip: z.boolean(),
+    domain_filter_groups_enabled: z.boolean(),
+    domain_filter_groups: z.array(z.string()),
+    ip_filter_groups_enabled: z.boolean(),
+    ip_filter_groups: z.array(z.string()),
     domain_filter_mode: z.boolean(),
     ip_filter_mode: z.boolean(),
     domain_list: z.string(),
@@ -72,6 +81,10 @@ type SSRFFormInput = z.input<typeof ssrfSchema>
 type NormalizedSSRFValues = {
   'fetch_setting.enable_ssrf_protection': boolean
   'fetch_setting.allow_private_ip': boolean
+  'fetch_setting.domain_filter_groups_enabled': boolean
+  'fetch_setting.domain_filter_groups': string[]
+  'fetch_setting.ip_filter_groups_enabled': boolean
+  'fetch_setting.ip_filter_groups': string[]
   'fetch_setting.domain_filter_mode': boolean
   'fetch_setting.ip_filter_mode': boolean
   'fetch_setting.domain_list': string[]
@@ -81,16 +94,7 @@ type NormalizedSSRFValues = {
 }
 
 type SSRFSectionProps = {
-  defaultValues: {
-    'fetch_setting.enable_ssrf_protection': boolean
-    'fetch_setting.allow_private_ip': boolean
-    'fetch_setting.domain_filter_mode': boolean
-    'fetch_setting.ip_filter_mode': boolean
-    'fetch_setting.domain_list': string[]
-    'fetch_setting.ip_list': string[]
-    'fetch_setting.allowed_ports': number[]
-    'fetch_setting.apply_ip_filter_for_domain': boolean
-  }
+  defaultValues: NormalizedSSRFValues
 }
 
 const splitLines = (value: string) =>
@@ -111,6 +115,12 @@ const buildFormDefaults = (
   fetch_setting: {
     enable_ssrf_protection: defaults['fetch_setting.enable_ssrf_protection'],
     allow_private_ip: defaults['fetch_setting.allow_private_ip'],
+    domain_filter_groups_enabled:
+      defaults['fetch_setting.domain_filter_groups_enabled'],
+    domain_filter_groups: defaults['fetch_setting.domain_filter_groups'],
+    ip_filter_groups_enabled:
+      defaults['fetch_setting.ip_filter_groups_enabled'],
+    ip_filter_groups: defaults['fetch_setting.ip_filter_groups'],
     domain_filter_mode: defaults['fetch_setting.domain_filter_mode'],
     ip_filter_mode: defaults['fetch_setting.ip_filter_mode'],
     domain_list: defaults['fetch_setting.domain_list'].join('\n'),
@@ -127,6 +137,13 @@ const normalizeDefaults = (
   'fetch_setting.enable_ssrf_protection':
     defaults['fetch_setting.enable_ssrf_protection'],
   'fetch_setting.allow_private_ip': defaults['fetch_setting.allow_private_ip'],
+  'fetch_setting.domain_filter_groups_enabled':
+    defaults['fetch_setting.domain_filter_groups_enabled'],
+  'fetch_setting.domain_filter_groups':
+    defaults['fetch_setting.domain_filter_groups'],
+  'fetch_setting.ip_filter_groups_enabled':
+    defaults['fetch_setting.ip_filter_groups_enabled'],
+  'fetch_setting.ip_filter_groups': defaults['fetch_setting.ip_filter_groups'],
   'fetch_setting.domain_filter_mode':
     defaults['fetch_setting.domain_filter_mode'],
   'fetch_setting.ip_filter_mode': defaults['fetch_setting.ip_filter_mode'],
@@ -141,6 +158,13 @@ const normalizeFormValues = (values: SSRFFormValues): NormalizedSSRFValues => ({
   'fetch_setting.enable_ssrf_protection':
     values.fetch_setting.enable_ssrf_protection,
   'fetch_setting.allow_private_ip': values.fetch_setting.allow_private_ip,
+  'fetch_setting.domain_filter_groups_enabled':
+    values.fetch_setting.domain_filter_groups_enabled,
+  'fetch_setting.domain_filter_groups':
+    values.fetch_setting.domain_filter_groups,
+  'fetch_setting.ip_filter_groups_enabled':
+    values.fetch_setting.ip_filter_groups_enabled,
+  'fetch_setting.ip_filter_groups': values.fetch_setting.ip_filter_groups,
   'fetch_setting.domain_filter_mode': values.fetch_setting.domain_filter_mode,
   'fetch_setting.ip_filter_mode': values.fetch_setting.ip_filter_mode,
   'fetch_setting.domain_list': splitLines(values.fetch_setting.domain_list),
@@ -160,6 +184,16 @@ const isEqual = (a: unknown, b: unknown) => {
 export function SSRFSection({ defaultValues }: SSRFSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const groups = useQuery({
+    queryKey: ['groups'],
+    queryFn: async () => requireServerSuccess(await getGroups()),
+  })
+  const groupOptions = [...new Set([...(groups.data?.data ?? []), 'auto'])].map(
+    (group) => ({
+      value: group,
+      label: group,
+    })
+  )
   const baselineRef = useRef<NormalizedSSRFValues>(
     normalizeDefaults(defaultValues)
   )
@@ -203,9 +237,19 @@ export function SSRFSection({ defaultValues }: SSRFSectionProps) {
 
   const domainFilterMode = form.watch('fetch_setting.domain_filter_mode')
   const ipFilterMode = form.watch('fetch_setting.ip_filter_mode')
+  const domainGroupsEnabled = form.watch(
+    'fetch_setting.domain_filter_groups_enabled'
+  )
+  const ipGroupsEnabled = form.watch('fetch_setting.ip_filter_groups_enabled')
 
   return (
     <SettingsSection title={t('SSRF Protection')}>
+      {groups.isError && (domainGroupsEnabled || ipGroupsEnabled) && (
+        <ErrorState
+          description={t('Failed to load groups')}
+          onRetry={() => void groups.refetch()}
+        />
+      )}
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
           <SettingsPageFormActions
@@ -302,6 +346,56 @@ export function SSRFSection({ defaultValues }: SSRFSectionProps) {
 
           <FormField
             control={form.control}
+            name='fetch_setting.domain_filter_groups_enabled'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>{t('Domain Fine-grained Filtering')}</FormLabel>
+                  <FormDescription>
+                    {t(
+                      'Apply these filter rules only to selected token groups'
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
+            )}
+          />
+          {domainGroupsEnabled && (
+            <FormField
+              control={form.control}
+              name='fetch_setting.domain_filter_groups'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('Domain Filter Token Groups')}</FormLabel>
+                  <FormControl>
+                    <MultiSelect
+                      aria-label={t('Domain Filter Token Groups')}
+                      options={groupOptions}
+                      selected={field.value}
+                      onChange={field.onChange}
+                      placeholder={t('Select groups')}
+                      disabled={groups.isPending || groups.isError}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'An empty selection applies these rules to no groups. Tokens without a group use the user group; Auto tokens match the auto group. Private IP and port restrictions remain global.'
+                    )}
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          )}
+
+          <FormField
+            control={form.control}
             name='fetch_setting.domain_list'
             render={({ field }) => (
               <FormItem>
@@ -364,6 +458,56 @@ export function SSRFSection({ defaultValues }: SSRFSectionProps) {
               </FormItem>
             )}
           />
+
+          <FormField
+            control={form.control}
+            name='fetch_setting.ip_filter_groups_enabled'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>{t('IP Fine-grained Filtering')}</FormLabel>
+                  <FormDescription>
+                    {t(
+                      'Apply these filter rules only to selected token groups'
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
+            )}
+          />
+          {ipGroupsEnabled && (
+            <FormField
+              control={form.control}
+              name='fetch_setting.ip_filter_groups'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('IP Filter Token Groups')}</FormLabel>
+                  <FormControl>
+                    <MultiSelect
+                      aria-label={t('IP Filter Token Groups')}
+                      options={groupOptions}
+                      selected={field.value}
+                      onChange={field.onChange}
+                      placeholder={t('Select groups')}
+                      disabled={groups.isPending || groups.isError}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'An empty selection applies these rules to no groups. Tokens without a group use the user group; Auto tokens match the auto group. Private IP and port restrictions remain global.'
+                    )}
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          )}
 
           <FormField
             control={form.control}

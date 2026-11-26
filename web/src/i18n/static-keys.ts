@@ -896,4 +896,10 @@ export const STATIC_I18N_KEYS = [
   'Verification method',
   'Admin permissions updated',
   'Provider ID',
+  // Inbound IP policy validation returned by the schema and settings API.
+  'Invalid inbound IP filter configuration',
+  'Inbound IP filter mode must be whitelist or blacklist',
+  'Inbound IP filter groups must contain non-empty names without surrounding spaces',
+  'Select at least one token group before enabling inbound IP filtering',
+  'Inbound IP filters must contain valid IP addresses or CIDR ranges',
 ] as const

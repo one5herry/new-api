@@ -392,6 +392,7 @@ export type OperationsSettings = {
 }
 
 export type SecuritySettings = {
+  'group_ip_filter.policy': string
   ModelRequestRateLimitEnabled: boolean
   ModelRequestRateLimitCount: number
   ModelRequestRateLimitSuccessCount: number
@@ -402,6 +403,10 @@ export type SecuritySettings = {
   SensitiveWords: string
   'fetch_setting.enable_ssrf_protection': boolean
   'fetch_setting.allow_private_ip': boolean
+  'fetch_setting.domain_filter_groups_enabled': boolean
+  'fetch_setting.domain_filter_groups': string[]
+  'fetch_setting.ip_filter_groups_enabled': boolean
+  'fetch_setting.ip_filter_groups': string[]
   'fetch_setting.domain_filter_mode': boolean
   'fetch_setting.ip_filter_mode': boolean
   'fetch_setting.domain_list': string[]

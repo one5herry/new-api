@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -533,4 +534,206 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+// Keep all group policy regression cases here, alongside the API-token auth paths.
+func setGroupIPPolicyForTest(t *testing.T, value string) {
+	t.Helper()
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	previous, exists := common.OptionMap[system_setting.GroupIPFilterOptionKey]
+	common.OptionMap[system_setting.GroupIPFilterOptionKey] = value
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		if exists {
+			common.OptionMap[system_setting.GroupIPFilterOptionKey] = previous
+		} else {
+			delete(common.OptionMap, system_setting.GroupIPFilterOptionKey)
+		}
+	})
+}
+
+func TestInboundIPPolicyValidation(t *testing.T) {
+	for _, value := range []string{
+		`not-json`, `null`, `[]`, `{}`, `{"mode":"other"}`,
+		`{"enabled":"true","mode":"whitelist"}`,
+		`{"enabled":true,"mode":"whitelist","groups":[]}`,
+		`{"mode":"whitelist","groups":[""]}`,
+		`{"mode":"whitelist","groups":[" default"]}`,
+		`{"mode":"whitelist","ip_list":["example.com"]}`,
+		`{"mode":"whitelist","ip_list":["192.0.2.0/33"]}`,
+		`{"mode":"whitelist","ip_list":["2001:db8::/129"]}`,
+		`{"mode":"whitelist","ip_list":[""]}`,
+	} {
+		t.Run(value, func(t *testing.T) {
+			_, err := system_setting.ParseGroupIPFilterPolicy(value)
+			require.Error(t, err)
+		})
+	}
+	policy, err := system_setting.ParseGroupIPFilterPolicy(`{"enabled":true,"mode":"whitelist","groups":["default","auto"],"ip_list":[" 192.0.2.1 ","2001:db8::/32"]}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"192.0.2.1", "2001:db8::/32"}, policy.IPList)
+}
+
+func TestInboundIPPolicyGroupAndTokenIntersection(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, tokenGroup, userGroup, client, tokenIPs string
+		groups, ips                                         []string
+		disabled, denied                                    bool
+	}{
+		{name: "IPv4 CIDR allows", client: "192.0.2.24:80", ips: []string{"192.0.2.0/24"}},
+		{name: "IPv6 CIDR allows", client: "[2001:db8::24]:80", ips: []string{"2001:db8::/32"}},
+		{name: "mapped IPv4 allows", client: "[::ffff:192.0.2.24]:80", ips: []string{"192.0.2.24"}},
+		{name: "IPv4 exact denies", client: "192.0.2.24:80", ips: []string{"192.0.2.25"}, denied: true},
+		{name: "IPv6 exact denies", client: "[2001:db8::24]:80", ips: []string{"2001:db8::25"}, denied: true},
+		{name: "empty whitelist denies", client: "192.0.2.24:80", denied: true},
+		{name: "empty blacklist allows", mode: "blacklist", client: "192.0.2.24:80"},
+		{name: "blacklist match denies", mode: "blacklist", client: "192.0.2.24:80", ips: []string{"192.0.2.0/24"}, denied: true},
+		{name: "blacklist nonmatch allows", mode: "blacklist", client: "192.0.2.24:80", ips: []string{"198.51.100.0/24"}},
+		{name: "unselected token group allows", tokenGroup: "other", client: "192.0.2.24:80"},
+		{name: "token group overrides user group", tokenGroup: "selected", userGroup: "other", client: "192.0.2.24:80", denied: true},
+		{name: "empty token uses user group", userGroup: "selected", client: "192.0.2.24:80", denied: true},
+		{name: "auto matches auto", tokenGroup: "auto", groups: []string{"auto"}, client: "192.0.2.24:80", denied: true},
+		{name: "auto does not match routing group", tokenGroup: "auto", client: "192.0.2.24:80"},
+		{name: "disabled policy allows", disabled: true, client: "192.0.2.24:80"},
+		{name: "group allow cannot bypass token deny", client: "192.0.2.24:80", ips: []string{"192.0.2.0/24"}, tokenIPs: "198.51.100.0/24", denied: true},
+		{name: "token allow cannot bypass group deny", client: "192.0.2.24:80", tokenIPs: "192.0.2.24", denied: true},
+		{name: "both restrictions allow", client: "192.0.2.24:80", ips: []string{"192.0.2.0/24"}, tokenIPs: "192.0.2.24"},
+		{name: "disabled group still checks token", disabled: true, client: "192.0.2.24:80", tokenIPs: "198.51.100.0/24", denied: true},
+		{name: "unresolved client fails closed", client: "invalid", ips: []string{"0.0.0.0/0"}, denied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == "" {
+				tc.mode = "whitelist"
+			}
+			if tc.groups == nil {
+				tc.groups = []string{"selected"}
+			}
+			if tc.userGroup == "" {
+				tc.userGroup = "selected"
+			}
+			data, err := common.Marshal(system_setting.GroupIPFilterPolicy{Enabled: !tc.disabled, Mode: tc.mode, Groups: tc.groups, IPList: tc.ips})
+			require.NoError(t, err)
+			setGroupIPPolicyForTest(t, string(data))
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			c.Request.RemoteAddr = tc.client
+			failure := checkTokenIPAccess(c, &model.Token{Id: 10, UserId: 20, Group: tc.tokenGroup, AllowIps: &tc.tokenIPs}, tc.userGroup)
+			if tc.denied {
+				require.NotNil(t, failure)
+				assert.Equal(t, http.StatusForbidden, failure.status)
+			} else {
+				assert.Nil(t, failure)
+			}
+		})
+	}
+}
+
+func TestInboundIPTokenAuthEnforcement(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	// Initialize the dialect column names used by API-key lookups, using
+	// the fixture's existing SQLite connection for logs as well.
+	previousLogType := common.LogDatabaseType()
+	t.Cleanup(func() { common.SetLogDatabaseType(previousLogType) })
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	user := createMiddlewarePATUser(t, "inbound-ip-user", "unused-dashboard-pat")
+	token := model.Token{UserId: user.Id, Key: "inboundiptestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	require.NoError(t, model.DB.Create(&token).Error)
+	const allowedPolicy = `{"enabled":true,"mode":"whitelist","groups":["default"],"ip_list":["192.0.2.0/24"]}`
+	for _, route := range []struct {
+		name, path, header, value string
+		auth                      gin.HandlerFunc
+	}{
+		{"bearer", "/v1/responses", "Authorization", "Bearer sk-inboundiptestkey", TokenAuth()},
+		{"anthropic", "/v1/messages", "x-api-key", "sk-inboundiptestkey", TokenAuth()},
+		{"gemini-header", "/v1beta/models", "x-goog-api-key", "sk-inboundiptestkey", TokenAuth()},
+		{"gemini-query", "/v1beta/models?key=sk-inboundiptestkey", "", "", TokenAuth()},
+		{"websocket", "/v1/realtime", "Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.sk-inboundiptestkey", TokenAuth()},
+		{"midjourney", "/mj/submit", "mj-api-secret", "sk-inboundiptestkey", TokenAuth()},
+		{"read-only", "/api/usage/token", "Authorization", "Bearer sk-inboundiptestkey", TokenAuthReadOnly()},
+		{"sandbox-read-only", "/api/sandbox/token", "Authorization", "Bearer sk-inboundiptestkey", SandboxTokenAuthReadOnly()},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies([]string{"127.0.0.1"}))
+			router.GET(strings.Split(route.path, "?")[0], route.auth, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+			for _, tc := range []struct {
+				name, peer, forwarded, policy string
+				want                          int
+			}{
+				{"blocked", "198.51.100.7:80", "", allowedPolicy, http.StatusForbidden},
+				{"allowed", "192.0.2.7:80", "", allowedPolicy, http.StatusNoContent},
+				{"public spoof ignored", "198.51.100.7:80", "192.0.2.7", allowedPolicy, http.StatusForbidden},
+				{"trusted proxy allows", "127.0.0.1:80", "192.0.2.7", allowedPolicy, http.StatusNoContent},
+				{"trusted proxy denies", "127.0.0.1:80", "198.51.100.7", allowedPolicy, http.StatusForbidden},
+				{"malformed policy fails closed", "192.0.2.7:80", "", `invalid`, http.StatusServiceUnavailable},
+				{"disabled policy takes effect", "198.51.100.7:80", "", system_setting.DefaultGroupIPFilterPolicy, http.StatusNoContent},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					setGroupIPPolicyForTest(t, tc.policy)
+					request := httptest.NewRequest(http.MethodGet, route.path, nil)
+					request.RemoteAddr = tc.peer
+					if route.header != "" {
+						request.Header.Set(route.header, route.value)
+					}
+					request.Header.Set("X-Forwarded-For", tc.forwarded)
+					request.Header.Set("X-Real-IP", tc.forwarded)
+					request.Header.Set("Accept-Language", "en")
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, request)
+					assert.Equal(t, tc.want, response.Code, response.Body.String())
+					assert.NotContains(t, response.Body.String(), token.Key)
+				})
+			}
+			// The read-only and sandbox middleware must enforce individual token
+			// restrictions as well as the group rule.
+			require.NoError(t, model.DB.Model(&token).Update("allow_ips", "198.51.100.0/24").Error)
+			setGroupIPPolicyForTest(t, allowedPolicy)
+			request := httptest.NewRequest(http.MethodGet, route.path, nil)
+			request.RemoteAddr = "192.0.2.7:80"
+			if route.header != "" {
+				request.Header.Set(route.header, route.value)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+			require.NoError(t, model.DB.Model(&token).Update("allow_ips", "").Error)
+		})
+	}
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/api/usage/token", TokenAuthReadOnly(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct{ language, denied, unavailable string }{
+		{"en", "Your IP address is not allowed for this token group", "IP access policy is unavailable, please contact the administrator"},
+		{"zh-CN", "您的 IP 不在此令牌分组允许的访问范围内", "IP 访问策略不可用，请联系管理员"},
+		{"zh-TW", "您的 IP 不在此權杖群組允許的存取範圍內", "IP 存取策略無法使用，請聯絡管理員"},
+	} {
+		t.Run("translations/"+tc.language, func(t *testing.T) {
+			for _, failure := range []struct {
+				policy, message string
+				status          int
+			}{
+				{allowedPolicy, tc.denied, http.StatusForbidden},
+				{"invalid", tc.unavailable, http.StatusServiceUnavailable},
+			} {
+				setGroupIPPolicyForTest(t, failure.policy)
+				request := httptest.NewRequest(http.MethodGet, "/api/usage/token", nil)
+				request.RemoteAddr = "198.51.100.7:80"
+				request.Header.Set("Authorization", "Bearer sk-inboundiptestkey")
+				request.Header.Set("Accept-Language", tc.language)
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, request)
+				assert.Equal(t, failure.status, response.Code)
+				assert.Contains(t, response.Body.String(), failure.message)
+			}
+		})
+	}
 }
