@@ -42,7 +42,10 @@ const calendarLocales = {
   vi,
 } as const
 
-interface DateTimePickerProps {
+interface DateTimePickerProps extends Pick<
+  React.ComponentProps<typeof Button>,
+  'id' | 'aria-describedby' | 'aria-invalid'
+> {
   value?: Date
   onChange?: (date: Date | undefined) => void
   placeholder?: string
@@ -54,6 +57,7 @@ export function DateTimePicker({
   onChange,
   placeholder,
   className,
+  ...triggerProps
 }: DateTimePickerProps) {
   const { t, i18n } = useTranslation()
   const placeholderText = placeholder ?? t('Select date')
@@ -119,6 +123,8 @@ export function DateTimePicker({
         <PopoverTrigger
           render={
             <Button
+              {...triggerProps}
+              type='button'
               variant='outline'
               className={cn(
                 'flex-1 justify-between font-normal',

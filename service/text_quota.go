@@ -450,7 +450,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
 		if !relayInfo.FixedResponse {
-			model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
+			model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota, model.ChannelModelSpendEvent{Model: relayInfo.OriginModelName, Time: relayInfo.StartTime.Unix()})
 		}
 	}
 

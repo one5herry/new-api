@@ -246,6 +246,7 @@ import {
   ChannelEditorLoadingState,
   ChannelModelsSection,
 } from './sections'
+import { ChannelModelSpendLimits } from './sections/channel-model-spend-limits'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -289,6 +290,7 @@ const SENSITIVE_FORM_FIELDS = [
   'header_override',
   'settings',
   'setting',
+  'model_spend_limits',
   'advanced_custom',
   'is_enterprise_account',
   'vertex_key_type',
@@ -4696,6 +4698,9 @@ export function ChannelMutateDrawer({
         }
         other={
           <>
+            <ChannelModelSpendLimits
+              disabled={sensitiveLocked || isSubmitting}
+            />
             <div
               role='group'
               aria-label={t('Channel Extra Settings')}

@@ -202,6 +202,22 @@ function addRequiredIssue(
   })
 }
 
+export const channelModelSpendLimitSchema = z.object({
+  enabled: z.boolean(),
+  model: z.string().trim().min(1, 'Please select a model').max(255),
+  limit_usd: z.number().positive('Spending limit must be greater than zero'),
+  reset_hours: z
+    .number()
+    .int('Reset period must be between 1 and 87600 whole hours')
+    .min(1, 'Reset period must be between 1 and 87600 whole hours')
+    .max(87600, 'Reset period must be between 1 and 87600 whole hours'),
+  start_time: z
+    .number()
+    .int()
+    .positive('Please select an effective start time')
+    .max(253402300799),
+})
+
 export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
@@ -260,6 +276,10 @@ export const channelFormSchema = z
     multi_key_type: z.enum(['random', 'polling']).optional(),
     batch_add_set_key_prefix_2_name: z.boolean().optional(),
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
+    model_spend_limits: z
+      .array(channelModelSpendLimitSchema)
+      .max(100)
+      .optional(),
     // Channel extra settings (stored in setting JSON, not sent directly)
     force_format: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
@@ -295,6 +315,18 @@ export const channelFormSchema = z
     upstream_model_update_ignored_models: z.string().optional(),
   })
   .superRefine((data, ctx) => {
+    const seenModels = new Set<string>()
+    for (const [index, limit] of (data.model_spend_limits ?? []).entries()) {
+      if (seenModels.has(limit.model)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['model_spend_limits', index, 'model'],
+          message: 'Each model can have only one spending limit',
+        })
+      }
+      seenModels.add(limit.model)
+    }
+
     if (
       [
         3,
@@ -455,6 +487,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   multi_key_type: 'random',
   batch_add_set_key_prefix_2_name: false,
   key_mode: 'append',
+  model_spend_limits: [],
   // Channel extra settings
   force_format: false,
   thinking_to_content: false,
@@ -499,6 +532,7 @@ export function transformChannelToFormDefaults(
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
   let extraSettings = {
+    model_spend_limits: [] as z.infer<typeof channelModelSpendLimitSchema>[],
     task_plugin_key: '',
     task_extend_plugin_keys: [] as string[],
     force_format: false,
@@ -521,6 +555,9 @@ export function transformChannelToFormDefaults(
         parsed.http2_connection_shards
       )
       extraSettings = {
+        model_spend_limits: Array.isArray(parsed.model_spend_limits)
+          ? parsed.model_spend_limits
+          : [],
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
         force_format: parsed.force_format || false,
@@ -648,6 +685,9 @@ export function transformChannelToFormDefaults(
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
   const settingObj: Record<string, unknown> = {
+    model_spend_limits: formData.model_spend_limits?.length
+      ? formData.model_spend_limits
+      : undefined,
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
         ? formData.task_plugin_key?.trim() || ''

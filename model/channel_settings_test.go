@@ -2,8 +2,10 @@ package model
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +18,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
@@ -191,6 +194,155 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 						assert.ElementsMatch(t, expectedEndpoints, endpoints)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestChannelModelSpendValidation(t *testing.T) {
+	previousQuota := common.QuotaPerUnit
+	common.QuotaPerUnit = 500000
+	t.Cleanup(func() { common.QuotaPerUnit = previousQuota })
+	valid := dto.ChannelModelSpendLimit{Enabled: true, Model: "gpt-4", LimitUSD: 0.01, ResetHours: 2, StartTime: 1700000123}
+	for _, tc := range []struct {
+		name   string
+		change func(*dto.ChannelModelSpendLimit)
+	}{
+		{"empty model", func(l *dto.ChannelModelSpendLimit) { l.Model = "" }},
+		{"whitespace model", func(l *dto.ChannelModelSpendLimit) { l.Model = " gpt-4" }},
+		{"zero amount", func(l *dto.ChannelModelSpendLimit) { l.LimitUSD = 0 }},
+		{"negative amount", func(l *dto.ChannelModelSpendLimit) { l.LimitUSD = -1 }},
+		{"nonfinite amount", func(l *dto.ChannelModelSpendLimit) { l.LimitUSD = math.Inf(1) }},
+		{"NaN amount", func(l *dto.ChannelModelSpendLimit) { l.LimitUSD = math.NaN() }},
+		{"oversized amount", func(l *dto.ChannelModelSpendLimit) { l.LimitUSD = math.MaxFloat64 }},
+		{"zero period", func(l *dto.ChannelModelSpendLimit) { l.ResetHours = 0 }},
+		{"overflowing period", func(l *dto.ChannelModelSpendLimit) { l.ResetHours = math.MaxInt64 }},
+		{"missing start", func(l *dto.ChannelModelSpendLimit) { l.StartTime = 0 }},
+		{"overflowing start", func(l *dto.ChannelModelSpendLimit) { l.StartTime = math.MaxInt64 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := valid
+			tc.change(&limit)
+			require.Error(t, ValidateChannelModelSpendLimits([]dto.ChannelModelSpendLimit{limit}))
+		})
+	}
+	require.NoError(t, ValidateChannelModelSpendLimits(nil))
+	require.NoError(t, ValidateChannelModelSpendLimits([]dto.ChannelModelSpendLimit{valid}))
+	require.Error(t, ValidateChannelModelSpendLimits([]dto.ChannelModelSpendLimit{valid, valid}))
+}
+
+func TestChannelModelSpendDatabase(t *testing.T) {
+	previousQuota := common.QuotaPerUnit
+	common.QuotaPerUnit = 500000
+	t.Cleanup(func() { common.QuotaPerUnit = previousQuota })
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "spend.db"))
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "spend_limit_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+			previousDB, previousCache, previousBatch := DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled
+			DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled = db, false, false
+			t.Cleanup(func() {
+				DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled = previousDB, previousCache, previousBatch
+				require.NoError(t, db.Migrator().DropTable(&ChannelModelSpend{}, &Channel{}))
+				require.NoError(t, sqlDB.Close())
+			})
+			var version string
+			versionQuery := "select version()"
+			if dialect == "sqlite" {
+				versionQuery = "select sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("%s version: %s", dialect, version)
+
+			// The released v1.0.0-rc.44 Channel schema is unchanged by this feature.
+			// Seed a representative existing channel before adding the new table.
+			require.NoError(t, db.AutoMigrate(&Channel{}))
+			channel := &Channel{Name: "existing", Key: "existing-key", Models: "gpt-4,GPT-4", UsedQuota: 1234}
+			require.NoError(t, db.Create(channel).Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&ChannelModelSpend{}))
+			}
+			var loaded Channel
+			require.NoError(t, db.First(&loaded, channel.Id).Error)
+			assert.Equal(t, channel.UsedQuota, loaded.UsedQuota)
+			assert.Equal(t, channel.Key, loaded.Key)
+
+			limit := dto.ChannelModelSpendLimit{Enabled: true, Model: "gpt-4", LimitUSD: 0.01, ResetHours: 2, StartTime: 1700000123}
+			channel.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit}})
+			require.NoError(t, channel.ValidateSettings())
+			require.NoError(t, db.Save(channel).Error)
+			require.NoError(t, db.First(&loaded, channel.Id).Error)
+			assert.Equal(t, limit, loaded.GetSetting().ModelSpendLimits[0])
+			start := limit.StartTime
+			require.NoError(t, RecordChannelModelSpend(channel.Id, limit.Model, 5000, start-1))
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start))
+			// Exact equality exhausts the limit; other models are isolated.
+			UpdateChannelUsedQuota(channel.Id, 5000, ChannelModelSpendEvent{Model: limit.Model, Time: start})
+			require.ErrorIs(t, CheckChannelModelSpend(channel, limit.Model, start+7199), ErrChannelModelSpendLimit)
+			require.NoError(t, CheckChannelModelSpend(channel, "GPT-4", start))
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start-1))
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start+7200))
+			other := &Channel{Name: "other", Key: "other-key", Setting: channel.Setting}
+			require.NoError(t, db.Create(other).Error)
+			require.NoError(t, CheckChannelModelSpend(other, limit.Model, start))
+			// Restart/migration cannot clear the durable counter or its unique key.
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&ChannelModelSpend{}))
+			}
+			require.ErrorIs(t, CheckChannelModelSpend(channel, limit.Model, start), ErrChannelModelSpendLimit)
+			// Old task refunds must not credit the new period.
+			require.NoError(t, RecordChannelModelSpend(channel.Id, limit.Model, 5000, start+7200))
+			require.NoError(t, RecordChannelModelSpend(channel.Id, limit.Model, -5000, start))
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start))
+			require.ErrorIs(t, CheckChannelModelSpend(channel, limit.Model, start+7200), ErrChannelModelSpendLimit)
+			// Disabling and raising the limit take effect without destroying usage.
+			limit.Enabled = false
+			channel.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit}})
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start+7200))
+			limit.Enabled, limit.LimitUSD = true, 0.02
+			channel.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit}})
+			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start+7200))
+			// Concurrent first writes must add, rather than overwrite, each charge.
+			var wg sync.WaitGroup
+			errors := make(chan error, 8)
+			for range 8 {
+				wg.Go(func() { errors <- RecordChannelModelSpend(other.Id, limit.Model, 1000, start) })
+			}
+			wg.Wait()
+			close(errors)
+			for err := range errors {
+				require.NoError(t, err)
+			}
+			window := channelModelSpendWindow(other.Id, other.GetSetting().ModelSpendLimits[0], start)
+			require.NoError(t, db.First(&window, "id = ?", window.ID).Error)
+			assert.EqualValues(t, 8000, window.UsedQuota)
+			require.NoError(t, RecordChannelModelSpend(other.Id, limit.Model, -9000, start))
+			require.NoError(t, db.First(&window, "id = ?", window.ID).Error)
+			assert.Zero(t, window.UsedQuota)
+			// A fresh database also creates the independent table idempotently.
+			require.NoError(t, db.Migrator().DropTable(&ChannelModelSpend{}, &Channel{}))
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&Channel{}, &ChannelModelSpend{}))
 			}
 		})
 	}

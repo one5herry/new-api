@@ -11,15 +11,26 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
+// ChannelModelSpendLimit caps settled gateway charges for one client-facing model.
+// Windows are anchored to StartTime and use whole hours.
+type ChannelModelSpendLimit struct {
+	Enabled    bool    `json:"enabled"`
+	Model      string  `json:"model"`
+	LimitUSD   float64 `json:"limit_usd"`
+	ResetHours int64   `json:"reset_hours"`
+	StartTime  int64   `json:"start_time"`
+}
+
 type ChannelSettings struct {
-	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
-	ForceFormat               bool   `json:"force_format,omitempty"`
-	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`
-	Proxy                     string `json:"proxy"`
-	PassThroughBodyEnabled    bool   `json:"pass_through_body_enabled,omitempty"`
-	ResponsesWebSocketEnabled bool   `json:"responses_websocket_enabled,omitempty"`
-	SystemPrompt              string `json:"system_prompt,omitempty"`
-	SystemPromptOverride      bool   `json:"system_prompt_override,omitempty"`
+	ModelSpendLimits          []ChannelModelSpendLimit `json:"model_spend_limits,omitempty"`
+	TaskPluginKey             string                   `json:"task_plugin_key,omitempty"`
+	ForceFormat               bool                     `json:"force_format,omitempty"`
+	ThinkingToContent         bool                     `json:"thinking_to_content,omitempty"`
+	Proxy                     string                   `json:"proxy"`
+	PassThroughBodyEnabled    bool                     `json:"pass_through_body_enabled,omitempty"`
+	ResponsesWebSocketEnabled bool                     `json:"responses_websocket_enabled,omitempty"`
+	SystemPrompt              string                   `json:"system_prompt,omitempty"`
+	SystemPromptOverride      bool                     `json:"system_prompt_override,omitempty"`
 	// TaskExtendPluginKeys lists the task plugins a New API channel (type 60)
 	// is extended with. The upstream gateway may host many plugins, so the
 	// channel serves every listed plugin's models while the request still pins

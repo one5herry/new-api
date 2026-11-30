@@ -78,6 +78,7 @@ const CONFIGURATION_BLOCKS = {
       'claude_beta_query',
     ],
   },
+  modelSpendLimits: { section: 'other', fields: ['model_spend_limits'] },
   extraSettings: {
     section: 'other',
     fields: [
@@ -139,6 +140,7 @@ export function getChannelConfigurationState(
   const openaiPassthrough = OPENAI_FIELD_PASSTHROUGH_TYPES.has(values.type)
   const claudePassthrough = CLAUDE_FIELD_PASSTHROUGH_TYPES.has(values.type)
   const configured: Record<ChannelConfigurationBlock, boolean> = {
+    modelSpendLimits: Boolean(values.model_spend_limits?.length),
     modelMapping: hasConfiguredJson(values.model_mapping),
     routingStrategy: Boolean(
       values.priority ||

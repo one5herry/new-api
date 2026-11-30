@@ -78,3 +78,6 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 relay.claude_code_only: "Claude models in this API group require Claude Code requests through POST /v1/messages"
+
+channel.model_spend_limit: "Channel model spending limit reached; retry after the next reset"
+channel.model_spend_check_failed: "Unable to check the channel model spending limit"

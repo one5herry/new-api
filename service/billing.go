@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -34,6 +35,14 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 			http.StatusBadRequest,
 			types.ErrOptionWithSkipRetry(),
 		)
+	}
+	// Recheck immediately before funding, including subsequent WebSocket turns.
+	if relayInfo.ChannelMeta != nil {
+		channel := &model.Channel{Id: relayInfo.ChannelId}
+		channel.SetSetting(relayInfo.ChannelSetting)
+		if apiErr := CheckChannelModelSpendLimit(c, channel, relayInfo.OriginModelName); apiErr != nil {
+			return apiErr
+		}
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
 	if apiErr != nil {

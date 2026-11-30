@@ -903,7 +903,12 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	return nil
 }
 
-func UpdateChannelUsedQuota(id int, quota int) {
+func UpdateChannelUsedQuota(id int, quota int, spend ...ChannelModelSpendEvent) {
+	for _, event := range spend {
+		if err := RecordChannelModelSpend(id, event.Model, quota, event.Time); err != nil {
+			common.SysError(common.LogText("failed to record channel model spend: channel_id=%d, error=%v", id, err))
+		}
+	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return
@@ -995,6 +1000,9 @@ func (channel *Channel) ValidateSettings() error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := ValidateChannelModelSpendLimits(channelParams.ModelSpendLimits); err != nil {
+		return err
 	}
 	if _, err := common.ParseProxyURLStrict(channelParams.Proxy); err != nil {
 		return fmt.Errorf("invalid channel proxy: %w", err)
