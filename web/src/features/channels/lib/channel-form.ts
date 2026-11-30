@@ -218,6 +218,10 @@ export const channelModelSpendLimitSchema = z.object({
     .max(253402300799),
 })
 
+export const channelSpendLimitSchema = channelModelSpendLimitSchema.omit({
+  model: true,
+})
+
 export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
@@ -276,6 +280,7 @@ export const channelFormSchema = z
     multi_key_type: z.enum(['random', 'polling']).optional(),
     batch_add_set_key_prefix_2_name: z.boolean().optional(),
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
+    spend_limit: channelSpendLimitSchema.optional(),
     model_spend_limits: z
       .array(channelModelSpendLimitSchema)
       .max(100)
@@ -532,6 +537,9 @@ export function transformChannelToFormDefaults(
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
   let extraSettings = {
+    spend_limit: undefined as
+      | z.infer<typeof channelSpendLimitSchema>
+      | undefined,
     model_spend_limits: [] as z.infer<typeof channelModelSpendLimitSchema>[],
     task_plugin_key: '',
     task_extend_plugin_keys: [] as string[],
@@ -555,6 +563,7 @@ export function transformChannelToFormDefaults(
         parsed.http2_connection_shards
       )
       extraSettings = {
+        spend_limit: parsed.spend_limit ?? undefined,
         model_spend_limits: Array.isArray(parsed.model_spend_limits)
           ? parsed.model_spend_limits
           : [],
@@ -685,6 +694,7 @@ export function transformChannelToFormDefaults(
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
   const settingObj: Record<string, unknown> = {
+    spend_limit: formData.spend_limit,
     model_spend_limits: formData.model_spend_limits?.length
       ? formData.model_spend_limits
       : undefined,

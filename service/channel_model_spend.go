@@ -21,6 +21,16 @@ func CheckChannelModelSpendLimit(c *gin.Context, channel *model.Channel, modelNa
 		relayconstant.RelayModeMidjourneyTaskImageSeed:
 		return nil
 	}
+	if channel.GetSetting().SpendLimit != nil || channel.Status == common.ChannelStatusSpendLimited {
+		limited, err := model.ReconcileChannelSpend(channel.Id, common.GetTimestamp())
+		if err != nil {
+			logger.LogError(c, common.LogText("failed to check channel spending limit: %s", err.Error()))
+			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgChannelSpendCheckFailed)), "channel_spend_check_failed", http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+		}
+		if limited {
+			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgChannelSpendLimit)), "channel_spend_limit_exceeded", http.StatusTooManyRequests, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+		}
+	}
 	err := model.CheckChannelModelSpend(channel, modelName, common.GetTimestamp())
 	if err == nil {
 		return nil

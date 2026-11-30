@@ -88,9 +88,13 @@ var channelReadOnlyFields = map[string]struct{}{
 	"balance":              {},
 	"balance_updated_time": {},
 	"used_quota":           {},
+	"spend_usage":          {},
+	"model_spend_usage":    {},
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
+	channel.SpendUsage = nil
+	channel.ModelSpendUsage = nil
 	if _, ok := requestData["created_time"]; ok {
 		channel.CreatedTime = 0
 	}

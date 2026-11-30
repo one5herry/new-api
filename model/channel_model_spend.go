@@ -109,25 +109,29 @@ func RecordChannelModelSpend(channelID int, modelName string, quota int, at int6
 			continue
 		}
 		window := channelModelSpendWindow(channelID, limit, at)
-		window.UsedQuota = min(math.MaxInt64/2, max(0, int64(quota)))
-		// Bound accumulation without overflowing in either direction. Individual
-		// request charges are already bounded by common quota conversion helpers.
-		delta := int64(quota)
-		const ceiling = int64(math.MaxInt64 / 2)
-		column := clause.Column{Table: clause.CurrentTable, Name: "used_quota"}
-		periodColumn := clause.Column{Table: clause.CurrentTable, Name: "window_start"}
-		update := gorm.Expr("CASE WHEN ? < ? THEN ? WHEN ? > ? THEN ? WHEN ? > ? THEN ? WHEN ? + ? < 0 THEN 0 ELSE ? + ? END",
-			periodColumn, window.WindowStart, window.UsedQuota, periodColumn, window.WindowStart, column,
-			column, ceiling-max(delta, 0), ceiling, column, delta, column, delta)
-		// Keep one row per rule. Late settlements/refunds from an expired period
-		// never overwrite or credit the current period, even across processes.
-		return DB.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "id"}},
-			DoUpdates: clause.Assignments(map[string]any{
-				"used_quota":   update,
-				"window_start": gorm.Expr("CASE WHEN ? < ? THEN ? ELSE ? END", periodColumn, window.WindowStart, window.WindowStart, periodColumn),
-			}),
-		}).Create(&window).Error
+		return recordChannelSpendWindow(DB, window, quota)
 	}
 	return nil
+}
+
+func recordChannelSpendWindow(db *gorm.DB, window ChannelModelSpend, quota int) error {
+	window.UsedQuota = min(math.MaxInt64/2, max(0, int64(quota)))
+	// Bound accumulation without overflowing in either direction. Individual
+	// request charges are already bounded by common quota conversion helpers.
+	delta := int64(quota)
+	const ceiling = int64(math.MaxInt64 / 2)
+	column := clause.Column{Table: clause.CurrentTable, Name: "used_quota"}
+	periodColumn := clause.Column{Table: clause.CurrentTable, Name: "window_start"}
+	update := gorm.Expr("CASE WHEN ? < ? THEN ? WHEN ? > ? THEN ? WHEN ? > ? THEN ? WHEN ? + ? < 0 THEN 0 ELSE ? + ? END",
+		periodColumn, window.WindowStart, window.UsedQuota, periodColumn, window.WindowStart, column,
+		column, ceiling-max(delta, 0), ceiling, column, delta, column, delta)
+	// Keep one row per rule. Late settlements/refunds from an expired period
+	// never overwrite or credit the current period, even across processes.
+	return db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"used_quota":   update,
+			"window_start": gorm.Expr("CASE WHEN ? < ? THEN ? ELSE ? END", periodColumn, window.WindowStart, window.WindowStart, periodColumn),
+		}),
+	}).Create(&window).Error
 }

@@ -559,7 +559,7 @@ export function validateGroups(groups: string): boolean {
  */
 export function channelNeedsAttention(channel: Channel): boolean {
   // Auto-disabled
-  if (channel.status === 3) {
+  if (channel.status === 3 || channel.status === 4) {
     return true
   }
 
@@ -585,6 +585,9 @@ export function channelNeedsAttention(channel: Channel): boolean {
  * Get attention reason for channel
  */
 export function getAttentionReason(channel: Channel): string | null {
+  if (channel.status === 4) {
+    return 'Spending limit reached'
+  }
   if (channel.status === 3) {
     return 'Auto-disabled'
   }

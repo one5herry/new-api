@@ -247,6 +247,7 @@ import {
   ChannelModelsSection,
 } from './sections'
 import { ChannelModelSpendLimits } from './sections/channel-model-spend-limits'
+import { ChannelSpendLimit } from './sections/channel-spend-limit'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -291,6 +292,7 @@ const SENSITIVE_FORM_FIELDS = [
   'settings',
   'setting',
   'model_spend_limits',
+  'spend_limit',
   'advanced_custom',
   'is_enterprise_account',
   'vertex_key_type',
@@ -537,6 +539,11 @@ export function ChannelMutateDrawer({
     queryKey: channelsQueryKeys.detail(channelId || 0),
     queryFn: async () => requireServerSuccess(await getChannel(channelId || 0)),
     enabled: open && isEditing && Boolean(channelId),
+    refetchInterval: (query) =>
+      query.state.data?.data?.spend_usage?.enabled ||
+      query.state.data?.data?.model_spend_usage?.some((usage) => usage.enabled)
+        ? 15000
+        : false,
     meta: { errorToast: false },
   })
 
@@ -4698,8 +4705,13 @@ export function ChannelMutateDrawer({
         }
         other={
           <>
+            <ChannelSpendLimit
+              disabled={sensitiveLocked || isSubmitting}
+              usage={channelData?.data?.spend_usage}
+            />
             <ChannelModelSpendLimits
               disabled={sensitiveLocked || isSubmitting}
+              usage={channelData?.data?.model_spend_usage}
             />
             <div
               role='group'

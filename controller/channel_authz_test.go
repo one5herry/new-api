@@ -104,6 +104,8 @@ func TestClearChannelReadOnlyFields(t *testing.T) {
 		Balance:            44.5,
 		BalanceUpdatedTime: 55,
 		UsedQuota:          66,
+		SpendUsage:         &model.ChannelSpendUsage{UsedUSD: 100},
+		ModelSpendUsage:    []model.ChannelModelSpendUsage{{Model: "gpt-4"}},
 		Models:             "gpt-4o",
 		Group:              "default",
 	}}
@@ -115,6 +117,8 @@ func TestClearChannelReadOnlyFields(t *testing.T) {
 		"balance":              channel.Balance,
 		"balance_updated_time": channel.BalanceUpdatedTime,
 		"used_quota":           channel.UsedQuota,
+		"spend_usage":          channel.SpendUsage,
+		"model_spend_usage":    channel.ModelSpendUsage,
 		"models":               channel.Models,
 		"group":                channel.Group,
 	})
@@ -125,6 +129,8 @@ func TestClearChannelReadOnlyFields(t *testing.T) {
 	assert.Zero(t, channel.Balance)
 	assert.Zero(t, channel.BalanceUpdatedTime)
 	assert.Zero(t, channel.UsedQuota)
+	assert.Nil(t, channel.SpendUsage)
+	assert.Nil(t, channel.ModelSpendUsage)
 	assert.Equal(t, "gpt-4o", channel.Models)
 	assert.Equal(t, "default", channel.Group)
 }

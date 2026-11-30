@@ -56,7 +56,9 @@ type Channel struct {
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
 	// cache info
-	Keys []string `json:"-" gorm:"-"`
+	Keys            []string                 `json:"-" gorm:"-"`
+	SpendUsage      *ChannelSpendUsage       `json:"spend_usage,omitempty" gorm:"-"`
+	ModelSpendUsage []ChannelModelSpendUsage `json:"model_spend_usage,omitempty" gorm:"-"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -716,7 +718,7 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 			info["status_reason"] = ChannelStatusReasonAllKeysDisabled
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
-		} else if status == common.ChannelStatusEnabled {
+		} else if status == common.ChannelStatusEnabled && channel.Status != common.ChannelStatusSpendLimited {
 			channel.Status = common.ChannelStatusEnabled
 		}
 	}
@@ -904,6 +906,13 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 }
 
 func UpdateChannelUsedQuota(id int, quota int, spend ...ChannelModelSpendEvent) {
+	at := common.GetTimestamp()
+	if len(spend) > 0 {
+		at = spend[0].Time
+	}
+	if err := RecordChannelSpend(id, quota, at); err != nil {
+		common.SysError(common.LogText("failed to record channel spend: channel_id=%d, error=%v", id, err))
+	}
 	for _, event := range spend {
 		if err := RecordChannelModelSpend(id, event.Model, quota, event.Time); err != nil {
 			common.SysError(common.LogText("failed to record channel model spend: channel_id=%d, error=%v", id, err))
@@ -929,7 +938,7 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
+	result := DB.Where("status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, common.ChannelStatusSpendLimited}).Delete(&Channel{})
 	return result.RowsAffected, result.Error
 }
 
@@ -1002,6 +1011,9 @@ func (channel *Channel) ValidateSettings() error {
 		}
 	}
 	if err := ValidateChannelModelSpendLimits(channelParams.ModelSpendLimits); err != nil {
+		return err
+	}
+	if err := ValidateChannelSpendLimit(channelParams.SpendLimit); err != nil {
 		return err
 	}
 	if _, err := common.ParseProxyURLStrict(channelParams.Proxy); err != nil {

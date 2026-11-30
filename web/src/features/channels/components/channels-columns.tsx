@@ -89,6 +89,7 @@ import {
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
+import { ChannelSpendProgress } from './channel-spend-progress'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
 import { DataTableRowActions } from './data-table-row-actions'
@@ -994,7 +995,7 @@ export function useChannelsColumns(
               : t(config.label)
 
           // Auto-disabled: show reason and time tooltip
-          if (status === 3) {
+          if (status === 3 || status === 4) {
             let statusReason = ''
             let statusTime = ''
             try {
@@ -1176,7 +1177,23 @@ export function useChannelsColumns(
       {
         accessorKey: 'balance',
         header: t('Used / Remaining'),
-        cell: ({ row }) => <BalanceCell channel={row.original} />,
+        cell: ({ row }) => (
+          <div className='flex min-w-0 flex-col gap-2'>
+            <BalanceCell channel={row.original} />
+            {sensitiveVisible && !isTagAggregateRow(row.original) && (
+              <>
+                <ChannelSpendProgress usage={row.original.spend_usage} />
+                {row.original.model_spend_usage?.map((usage) => (
+                  <ChannelSpendProgress
+                    key={usage.model}
+                    model={usage.model}
+                    usage={usage}
+                  />
+                ))}
+              </>
+            )}
+          </div>
+        ),
         size: 180,
       },
 

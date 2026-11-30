@@ -34,13 +34,35 @@ export const channelInfoSchema = z.object({
 
 export type ChannelInfo = z.infer<typeof channelInfoSchema>
 
+export const channelSpendUsageSchema = z.object({
+  enabled: z.boolean(),
+  active: z.boolean(),
+  limited: z.boolean(),
+  used_usd: z.number(),
+  limit_usd: z.number(),
+  window_start: z.number(),
+  reset_at: z.number(),
+})
+
+export type ChannelSpendUsage = z.infer<typeof channelSpendUsageSchema>
+
+export const channelModelSpendUsageSchema = channelSpendUsageSchema.extend({
+  model: z.string(),
+  start_time: z.number(),
+  reset_hours: z.number(),
+})
+
+export type ChannelModelSpendUsage = z.infer<
+  typeof channelModelSpendUsageSchema
+>
+
 export const channelSchema = z.object({
   id: z.number(),
   type: z.number(),
   key: z.string(),
   openai_organization: z.string().nullish(),
   test_model: z.string().nullish(),
-  status: z.number(), // 1: enabled, 0: manual disabled, 2: auto disabled
+  status: z.number(), // 1: enabled, 2: manual disabled, 3: auto disabled, 4: spending limit
   name: z.string(),
   weight: z.number().nullish(),
   created_time: z.number(),
@@ -53,6 +75,8 @@ export const channelSchema = z.object({
   models: z.string().default(''),
   group: z.string().default('default'),
   used_quota: z.number().default(0),
+  spend_usage: channelSpendUsageSchema.nullish(),
+  model_spend_usage: z.array(channelModelSpendUsageSchema).nullish(),
   model_mapping: z.string().nullish(),
   status_code_mapping: z.string().nullish(),
   priority: z.number().nullish(),

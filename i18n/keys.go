@@ -6,6 +6,8 @@ package i18n
 
 // Errors returned to AI clients
 const (
+	MsgChannelSpendLimit            = "channel.spend_limit"
+	MsgChannelSpendCheckFailed      = "channel.spend_check_failed"
 	MsgChannelModelSpendLimit       = "channel.model_spend_limit"
 	MsgChannelModelSpendCheckFailed = "channel.model_spend_check_failed"
 	MsgDatabaseError                = "common.database_error"

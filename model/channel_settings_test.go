@@ -259,11 +259,18 @@ func TestChannelModelSpendDatabase(t *testing.T) {
 			if dialect == "sqlite" {
 				sqlDB.SetMaxOpenConns(1)
 			}
+			previousDialect := common.MainDatabaseType()
+			if dialect == "postgres" {
+				common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+			} else {
+				common.SetMainDatabaseType(common.DatabaseType(dialect))
+			}
+			t.Cleanup(func() { common.SetMainDatabaseType(previousDialect) })
 			previousDB, previousCache, previousBatch := DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled
 			DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled = db, false, false
 			t.Cleanup(func() {
 				DB, common.MemoryCacheEnabled, common.BatchUpdateEnabled = previousDB, previousCache, previousBatch
-				require.NoError(t, db.Migrator().DropTable(&ChannelModelSpend{}, &Channel{}))
+				require.NoError(t, db.Migrator().DropTable(&Ability{}, &ChannelModelSpend{}, &Channel{}))
 				require.NoError(t, sqlDB.Close())
 			})
 			var version string
@@ -305,6 +312,27 @@ func TestChannelModelSpendDatabase(t *testing.T) {
 			other := &Channel{Name: "other", Key: "other-key", Setting: channel.Setting}
 			require.NoError(t, db.Create(other).Error)
 			require.NoError(t, CheckChannelModelSpend(other, limit.Model, start))
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{channel, other}, start))
+			assert.Nil(t, channel.SpendUsage, "model-only channels do not need a total budget")
+			require.Len(t, channel.ModelSpendUsage, 1)
+			assert.Equal(t, limit.Model, channel.ModelSpendUsage[0].Model)
+			assert.Equal(t, 0.01, channel.ModelSpendUsage[0].UsedUSD)
+			assert.True(t, channel.ModelSpendUsage[0].Limited)
+			assert.Equal(t, start+7200, channel.ModelSpendUsage[0].ResetAt)
+			assert.Zero(t, other.ModelSpendUsage[0].UsedUSD)
+			// A model scheduled for later has its own zero-valued progress.
+			view := &Channel{Id: channel.Id}
+			future := limit
+			future.Model, future.StartTime = "GPT-4", start+100
+			view.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit, future}})
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{view}, start))
+			require.Len(t, view.ModelSpendUsage, 2)
+			assert.Equal(t, 0.01, view.ModelSpendUsage[0].UsedUSD)
+			assert.False(t, view.ModelSpendUsage[1].Active)
+			assert.Zero(t, view.ModelSpendUsage[1].UsedUSD)
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{channel}, start+7200))
+			assert.Zero(t, channel.ModelSpendUsage[0].UsedUSD)
+			assert.False(t, channel.ModelSpendUsage[0].Limited)
 			// Restart/migration cannot clear the durable counter or its unique key.
 			for range 2 {
 				require.NoError(t, db.AutoMigrate(&ChannelModelSpend{}))
@@ -319,6 +347,9 @@ func TestChannelModelSpendDatabase(t *testing.T) {
 			limit.Enabled = false
 			channel.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit}})
 			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start+7200))
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{channel}, start+7200))
+			assert.Equal(t, 0.01, channel.ModelSpendUsage[0].UsedUSD)
+			assert.False(t, channel.ModelSpendUsage[0].Limited)
 			limit.Enabled, limit.LimitUSD = true, 0.02
 			channel.SetSetting(dto.ChannelSettings{ModelSpendLimits: []dto.ChannelModelSpendLimit{limit}})
 			require.NoError(t, CheckChannelModelSpend(channel, limit.Model, start+7200))
@@ -339,8 +370,121 @@ func TestChannelModelSpendDatabase(t *testing.T) {
 			require.NoError(t, RecordChannelModelSpend(other.Id, limit.Model, -9000, start))
 			require.NoError(t, db.First(&window, "id = ?", window.ID).Error)
 			assert.Zero(t, window.UsedQuota)
+			// Whole-channel limits share durable window storage and aggregate all models.
+			require.NoError(t, db.AutoMigrate(&Ability{}))
+			total := &Channel{Name: "total-budget", Key: "one\ntwo", Status: common.ChannelStatusEnabled}
+			budget := &dto.ChannelSpendLimit{Enabled: true, LimitUSD: 0.01, ResetHours: 2, StartTime: start}
+			total.SetSetting(dto.ChannelSettings{SpendLimit: budget})
+			require.NoError(t, total.ValidateSettings())
+			require.NoError(t, db.Create(total).Error)
+			require.NoError(t, db.Create(&Ability{ChannelId: total.Id, Group: "default", Model: "gpt-4", Enabled: true}).Error)
+			limited, err := reconcileChannelSpend(total.Id, 10000, start-1, start-1)
+			require.NoError(t, err)
+			assert.False(t, limited, "charges before the start are excluded")
+			limited, err = reconcileChannelSpend(total.Id, 3000, start, start)
+			require.NoError(t, err)
+			assert.False(t, limited)
+			limited, err = reconcileChannelSpend(total.Id, 2500, start, start)
+			require.NoError(t, err)
+			assert.True(t, limited, "the final request may exceed the limit")
+			require.NoError(t, db.First(total, total.Id).Error)
+			assert.Equal(t, common.ChannelStatusSpendLimited, total.Status)
+			var ability Ability
+			require.NoError(t, db.Where("channel_id = ?", total.Id).First(&ability).Error)
+			assert.False(t, ability.Enabled, "limited channels must be removed from routing")
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{total}, start))
+			assert.InDelta(t, 0.011, total.SpendUsage.UsedUSD, 0.0000001)
+			assert.Equal(t, start+7200, total.SpendUsage.ResetAt)
+			assert.True(t, total.SpendUsage.Limited)
+			// A refund preserves this suspension, while a reset restores routing.
+			limited, err = reconcileChannelSpend(total.Id, -5500, start, start+7199)
+			require.NoError(t, err)
+			assert.True(t, limited)
+			limited, err = ReconcileChannelSpend(total.Id, start+7200)
+			require.NoError(t, err)
+			assert.False(t, limited)
+			require.NoError(t, db.First(total, total.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, total.Status)
+			require.NoError(t, db.Where("channel_id = ?", total.Id).First(&ability).Error)
+			assert.True(t, ability.Enabled)
+			// Late settlements and old refunds cannot consume or credit the new window.
+			_, err = reconcileChannelSpend(total.Id, 5000, start, start+7200)
+			require.NoError(t, err)
+			limited, err = reconcileChannelSpend(total.Id, 5000, start+7200, start+7200)
+			require.NoError(t, err)
+			assert.True(t, limited)
+			_, err = reconcileChannelSpend(total.Id, -5000, start, start+7200)
+			require.NoError(t, err)
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{total}, start+7200))
+			assert.Equal(t, 0.01, total.SpendUsage.UsedUSD)
+			// Manual and fault disabling must survive the budget reset.
+			for _, status := range []int{common.ChannelStatusManuallyDisabled, common.ChannelStatusAutoDisabled} {
+				require.NoError(t, db.Model(total).Update("status", status).Error)
+				_, err = ReconcileChannelSpend(total.Id, start+14400)
+				require.NoError(t, err)
+				require.NoError(t, db.First(total, total.Id).Error)
+				assert.Equal(t, status, total.Status)
+			}
+			// Budget reset leaves failed individual keys untouched.
+			total.Status = common.ChannelStatusEnabled
+			total.ChannelInfo = ChannelInfo{IsMultiKey: true, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled}}
+			require.NoError(t, db.Save(total).Error)
+			limited, err = reconcileChannelSpend(total.Id, 5000, start+14400, start+14400)
+			require.NoError(t, err)
+			assert.True(t, limited)
+			_, err = ReconcileChannelSpend(total.Id, start+21600)
+			require.NoError(t, err)
+			require.NoError(t, db.First(total, total.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, total.Status)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, total.ChannelInfo.MultiKeyStatusList[0])
+			// No available key means that budget recovery retains fault suspension.
+			total.ChannelInfo.MultiKeyStatusList[1] = common.ChannelStatusAutoDisabled
+			require.NoError(t, db.Save(total).Error)
+			_, err = reconcileChannelSpend(total.Id, 5000, start+21600, start+21600)
+			require.NoError(t, err)
+			_, err = ReconcileChannelSpend(total.Id, start+28800)
+			require.NoError(t, err)
+			require.NoError(t, db.First(total, total.Id).Error)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, total.Status)
+			// Concurrent charges without model metadata still contribute to the total.
+			budget.StartTime = common.GetTimestamp() - 10
+			total.Status, total.ChannelInfo = common.ChannelStatusEnabled, ChannelInfo{}
+			total.SetSetting(dto.ChannelSettings{SpendLimit: budget})
+			require.NoError(t, db.Save(total).Error)
+			chargeErrors := make(chan error, 8)
+			for range 8 {
+				wg.Go(func() { chargeErrors <- RecordChannelSpend(total.Id, 1000, budget.StartTime) })
+			}
+			wg.Wait()
+			close(chargeErrors)
+			for err := range chargeErrors {
+				require.NoError(t, err)
+			}
+			require.NoError(t, db.First(total, total.Id).Error)
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{total}, common.GetTimestamp()))
+			assert.Equal(t, 0.016, total.SpendUsage.UsedUSD)
+			assert.Equal(t, common.ChannelStatusSpendLimited, total.Status)
+			// Total and per-model budgets coexist, matching the original model name.
+			total.SetSetting(dto.ChannelSettings{SpendLimit: budget, ModelSpendLimits: []dto.ChannelModelSpendLimit{{
+				Enabled: true, Model: "client-model-a", LimitUSD: 0.002, ResetHours: 2, StartTime: budget.StartTime,
+			}}})
+			require.NoError(t, db.Save(total).Error)
+			for _, modelName := range []string{"client-model-a", "client-model-b"} {
+				UpdateChannelUsedQuota(total.Id, 1000, ChannelModelSpendEvent{Model: modelName, Time: budget.StartTime})
+			}
+			require.ErrorIs(t, CheckChannelModelSpend(total, "client-model-a", budget.StartTime), ErrChannelModelSpendLimit)
+			require.NoError(t, AttachChannelSpendUsage([]*Channel{total}, budget.StartTime))
+			assert.Equal(t, 0.02, total.SpendUsage.UsedUSD)
+			budget.Enabled = false
+			total.SetSetting(dto.ChannelSettings{SpendLimit: budget})
+			require.NoError(t, db.Save(total).Error)
+			_, err = ReconcileChannelSpend(total.Id, common.GetTimestamp())
+			require.NoError(t, err)
+			require.NoError(t, db.First(total, total.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, total.Status)
+
 			// A fresh database also creates the independent table idempotently.
-			require.NoError(t, db.Migrator().DropTable(&ChannelModelSpend{}, &Channel{}))
+			require.NoError(t, db.Migrator().DropTable(&Ability{}, &ChannelModelSpend{}, &Channel{}))
 			for range 2 {
 				require.NoError(t, db.AutoMigrate(&Channel{}, &ChannelModelSpend{}))
 			}

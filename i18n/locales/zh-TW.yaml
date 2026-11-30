@@ -81,4 +81,6 @@ channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 relay.claude_code_only: "此 API 分組內的 Claude 模型僅接受 Claude Code 透過 POST /v1/messages 發起的請求"
 
 channel.model_spend_limit: "渠道模型消耗已達限額，請在下次重置後重試"
+channel.spend_limit: "渠道消耗已達限額，將在下次重置後自動啟用"
+channel.spend_check_failed: "無法檢查渠道消耗限額"
 channel.model_spend_check_failed: "無法檢查渠道模型消耗限額"

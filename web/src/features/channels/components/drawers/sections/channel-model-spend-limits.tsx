@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 import { useFieldArray, useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
-import { DateTimePicker } from '@/components/datetime-picker'
 import { Button } from '@/components/ui/button'
 import {
   FieldDescription,
@@ -34,14 +33,19 @@ import {
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
-import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 
 import type { ChannelFormValues } from '../../../lib/channel-form'
 import { parseModelsString } from '../../../lib/model-mapping-validation'
+import type { ChannelModelSpendUsage } from '../../../types'
+import { ChannelSpendProgress } from '../../channel-spend-progress'
+import { ChannelSpendFields } from './channel-spend-fields'
 
-export function ChannelModelSpendLimits(props: { disabled: boolean }) {
+export function ChannelModelSpendLimits(props: {
+  disabled: boolean
+  usage?: ChannelModelSpendUsage[] | null
+}) {
   const { t } = useTranslation()
   const form = useFormContext<ChannelFormValues>()
   const rules = useFieldArray({
@@ -51,6 +55,7 @@ export function ChannelModelSpendLimits(props: { disabled: boolean }) {
   const models = parseModelsString(
     useWatch({ control: form.control, name: 'models' })
   )
+  const limits = useWatch({ control: form.control, name: 'model_spend_limits' })
 
   return (
     <FieldSet
@@ -131,72 +136,21 @@ export function ChannelModelSpendLimits(props: { disabled: boolean }) {
                   </FormItem>
                 )}
               />
-              <FormField
-                control={form.control}
-                name={`model_spend_limits.${index}.limit_usd`}
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Spending limit (USD)')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        {...field}
-                        type='number'
-                        min='0'
-                        step='any'
-                        onChange={(event) =>
-                          field.onChange(Number(event.target.value))
-                        }
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name={`model_spend_limits.${index}.reset_hours`}
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Reset period (hours)')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        {...field}
-                        type='number'
-                        min='1'
-                        max='87600'
-                        step='1'
-                        onChange={(event) =>
-                          field.onChange(Number(event.target.value))
-                        }
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name={`model_spend_limits.${index}.start_time`}
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Effective start time')}</FormLabel>
-                    <FormControl>
-                      <DateTimePicker
-                        value={
-                          field.value ? new Date(field.value * 1000) : undefined
-                        }
-                        onChange={(date) =>
-                          field.onChange(
-                            date ? Math.floor(date.getTime() / 1000) : 0
-                          )
-                        }
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
+              <ChannelSpendFields name={`model_spend_limits.${index}`} />
             </FieldGroup>
+            <ChannelSpendProgress
+              model={limits?.[index]?.model}
+              usage={props.usage?.find((usage) => {
+                const limit = limits?.[index]
+                return (
+                  limit?.enabled &&
+                  usage.model === limit.model &&
+                  usage.start_time === limit.start_time &&
+                  usage.reset_hours === limit.reset_hours &&
+                  usage.limit_usd === limit.limit_usd
+                )
+              })}
+            />
           </FieldSet>
         ))}
       </FieldGroup>

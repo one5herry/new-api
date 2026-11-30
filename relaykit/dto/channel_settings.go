@@ -21,7 +21,15 @@ type ChannelModelSpendLimit struct {
 	StartTime  int64   `json:"start_time"`
 }
 
+type ChannelSpendLimit struct {
+	Enabled    bool    `json:"enabled"`
+	LimitUSD   float64 `json:"limit_usd"`
+	ResetHours int64   `json:"reset_hours"`
+	StartTime  int64   `json:"start_time"`
+}
+
 type ChannelSettings struct {
+	SpendLimit                *ChannelSpendLimit       `json:"spend_limit,omitempty"`
 	ModelSpendLimits          []ChannelModelSpendLimit `json:"model_spend_limits,omitempty"`
 	TaskPluginKey             string                   `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool                     `json:"force_format,omitempty"`

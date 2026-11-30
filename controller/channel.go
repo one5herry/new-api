@@ -256,6 +256,10 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
+	if err := model.AttachChannelSpendUsage(channelData, common.GetTimestamp()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 	}
@@ -451,6 +455,10 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
+	if err := model.AttachChannelSpendUsage(pagedData, common.GetTimestamp()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 	}
@@ -479,6 +487,10 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 	if channel != nil {
+		if err := model.AttachChannelSpendUsage([]*model.Channel{channel}, common.GetTimestamp()); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		clearChannelInfo(channel)
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -878,7 +890,7 @@ func DeleteChannel(c *gin.Context) {
 func DeleteDisabledChannel(c *gin.Context) {
 	var ids []int
 	if err := model.DB.Model(&model.Channel{}).
-		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
+		Where("status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, common.ChannelStatusSpendLimited}).
 		Pluck("id", &ids).Error; err != nil {
 		common.ApiError(c, err)
 		return
@@ -1226,6 +1238,10 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if _, err := model.ReconcileChannelSpend(channel.Id, common.GetTimestamp()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	model.InitChannelCache()
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
@@ -1257,6 +1273,16 @@ func UpdateChannel(c *gin.Context) {
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	channel.Key = ""
+	if saved, err := model.GetChannelById(channel.Id, false); err == nil {
+		channel.Status, channel.OtherInfo = saved.Status, saved.OtherInfo
+	} else {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.AttachChannelSpendUsage([]*model.Channel{&channel.Channel}, common.GetTimestamp()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	clearChannelInfo(&channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

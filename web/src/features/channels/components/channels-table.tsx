@@ -293,6 +293,14 @@ export function ChannelsTable() {
       }
     },
     placeholderData: (previousData) => previousData,
+    refetchInterval: (query) =>
+      query.state.data?.data?.items?.some(
+        (channel) =>
+          channel.spend_usage?.enabled ||
+          channel.model_spend_usage?.some((usage) => usage.enabled)
+      )
+        ? 15000
+        : false,
   })
 
   // Apply tag aggregation if tag mode is enabled

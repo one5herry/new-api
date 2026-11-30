@@ -36,8 +36,10 @@ import {
   transformChannelToFormDefaults,
   type ChannelFormValues,
 } from '../../lib/channel-form'
-import { channelSchema } from '../../types'
+import { channelSchema, type ChannelModelSpendUsage } from '../../types'
+import { ChannelSpendProgress } from '../channel-spend-progress'
 import { ChannelModelSpendLimits } from '../drawers/sections/channel-model-spend-limits'
+import { ChannelSpendLimit } from '../drawers/sections/channel-spend-limit'
 
 const initialRule = {
   enabled: true,
@@ -50,6 +52,8 @@ const initialRule = {
 function SpendLimitForm(props: {
   disabled?: boolean
   rules?: ChannelFormValues['model_spend_limits']
+  budget?: ChannelFormValues['spend_limit']
+  modelUsage?: ChannelModelSpendUsage[]
   onSubmit?: (values: ChannelFormValues) => void
 }) {
   const form = useForm<ChannelFormValues>({
@@ -61,12 +65,17 @@ function SpendLimitForm(props: {
       key: 'key',
       models: 'gpt-4,gpt-5',
       model_spend_limits: props.rules ?? [],
+      spend_limit: props.budget,
     },
   })
   return (
     <Form {...form}>
       <form onSubmit={form.handleSubmit((values) => props.onSubmit?.(values))}>
-        <ChannelModelSpendLimits disabled={props.disabled ?? false} />
+        <ChannelModelSpendLimits
+          disabled={props.disabled ?? false}
+          usage={props.modelUsage}
+        />
+        <ChannelSpendLimit disabled={props.disabled ?? false} />
         <Button type='submit'>Save</Button>
       </form>
     </Form>
@@ -114,6 +123,213 @@ test('adds a rule, selects a model, edits its limits and saves it in channel set
       reset_hours: 6,
     },
   ])
+})
+
+test('enabling a channel limit creates editable defaults and saves the total budget separately from model rules', async () => {
+  const onSubmit = vi.fn()
+  const user = userEvent.setup()
+  render(<SpendLimitForm onSubmit={onSubmit} />)
+  await user.click(
+    screen.getByRole('switch', { name: 'Enable channel spending limit' })
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Spending limit (USD)' }),
+    { target: { value: '25' } }
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Reset period (hours)' }),
+    { target: { value: '12' } }
+  )
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+  const values = onSubmit.mock.calls[0][0] as ChannelFormValues
+  expect(
+    JSON.parse(transformFormDataToUpdatePayload(values, 1).setting ?? '{}')
+      .spend_limit
+  ).toEqual({
+    enabled: true,
+    limit_usd: 25,
+    reset_hours: 12,
+    start_time: expect.any(Number),
+  })
+  expect(getChannelConfigurationSection('spend_limit')).toBe('other')
+})
+
+test('disabling a channel limit retains its amount and schedule for later re-enabling', async () => {
+  const onSubmit = vi.fn()
+  const user = userEvent.setup()
+  const budget = {
+    enabled: true,
+    limit_usd: 15,
+    reset_hours: 6,
+    start_time: 1700000123,
+  }
+  render(<SpendLimitForm budget={budget} onSubmit={onSubmit} />)
+  await user.click(
+    screen.getByRole('switch', { name: 'Enable channel spending limit' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+  expect(onSubmit.mock.calls[0][0].spend_limit).toEqual({
+    ...budget,
+    enabled: false,
+  })
+})
+
+test('invalid channel amounts and reset hours prevent submission and locked controls cannot be edited', async () => {
+  const onSubmit = vi.fn()
+  const budget = {
+    enabled: true,
+    limit_usd: 0,
+    reset_hours: 0.5,
+    start_time: 1700000123,
+  }
+  const { rerender } = render(
+    <SpendLimitForm budget={budget} onSubmit={onSubmit} />
+  )
+  const element = screen.getByRole('button', { name: 'Save' }).closest('form')
+  expect(element).not.toBeNull()
+  if (element) fireEvent.submit(element)
+  await waitFor(() =>
+    expect(
+      screen.getByRole('spinbutton', { name: 'Spending limit (USD)' })
+    ).toHaveAttribute('aria-invalid', 'true')
+  )
+  expect(onSubmit).not.toHaveBeenCalled()
+  rerender(<SpendLimitForm disabled budget={budget} onSubmit={onSubmit} />)
+  expect(
+    screen.getByRole('switch', { name: 'Enable channel spending limit' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.getByRole('spinbutton', { name: 'Spending limit (USD)' })
+  ).toBeDisabled()
+  expect(
+    screen.getByRole('button', { name: 'Effective start time' })
+  ).toBeDisabled()
+})
+
+test('channel progress shows current spending and reset time, caps the bar on overshoot and clears after reset', () => {
+  const usage = {
+    enabled: true,
+    active: true,
+    limited: false,
+    used_usd: 4,
+    limit_usd: 10,
+    window_start: 1700000123,
+    reset_at: 1700007323,
+  }
+  const { rerender } = render(<ChannelSpendProgress usage={usage} />)
+  expect(
+    screen.getByRole('progressbar', { name: 'Current cycle spending' })
+  ).toHaveAttribute('aria-valuenow', '40')
+  expect(screen.getByRole('progressbar')).toHaveAttribute(
+    'aria-valuetext',
+    '$4 / $10'
+  )
+  expect(screen.getByText(/^Resets at /)).toBeInTheDocument()
+  rerender(
+    <ChannelSpendProgress usage={{ ...usage, used_usd: 12, limited: true }} />
+  )
+  expect(screen.getByRole('progressbar')).toHaveAttribute(
+    'aria-valuenow',
+    '100'
+  )
+  expect(screen.getByRole('progressbar')).toHaveAttribute(
+    'aria-valuetext',
+    '$12 / $10'
+  )
+  expect(screen.getByText('Spending limit reached')).toBeInTheDocument()
+  rerender(
+    <ChannelSpendProgress
+      usage={{ ...usage, used_usd: 0, reset_at: usage.reset_at + 7200 }}
+    />
+  )
+  expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0')
+  expect(screen.queryByText('Spending limit reached')).not.toBeInTheDocument()
+})
+
+test('scheduled limits show their start time and disabled or absent limits hide progress', () => {
+  const usage = {
+    enabled: true,
+    active: false,
+    limited: false,
+    used_usd: 0,
+    limit_usd: 10,
+    window_start: 1700000123,
+    reset_at: 1700007323,
+  }
+  const { rerender } = render(<ChannelSpendProgress usage={usage} />)
+  expect(screen.getByText(/^Starts at /)).toBeInTheDocument()
+  rerender(<ChannelSpendProgress usage={{ ...usage, enabled: false }} />)
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+  rerender(<ChannelSpendProgress />)
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+})
+
+test('model rules display independent progress and refreshed usage resets only the expired model', () => {
+  const rules = [initialRule, { ...initialRule, model: 'gpt-5' }]
+  const usage = rules.map((rule, index) => ({
+    ...rule,
+    active: true,
+    limited: false,
+    used_usd: index === 0 ? 4 : 2,
+    window_start: rule.start_time,
+    reset_at: rule.start_time + rule.reset_hours * 3600,
+  }))
+  const { rerender } = render(
+    <SpendLimitForm rules={rules} modelUsage={usage} />
+  )
+  expect(screen.getByRole('progressbar', { name: 'gpt-4' })).toHaveAttribute(
+    'aria-valuenow',
+    '40'
+  )
+  expect(screen.getByRole('progressbar', { name: 'gpt-5' })).toHaveAttribute(
+    'aria-valuenow',
+    '20'
+  )
+  rerender(
+    <SpendLimitForm
+      rules={rules}
+      modelUsage={[
+        {
+          ...usage[0],
+          used_usd: 0,
+          window_start: usage[0].reset_at,
+          reset_at: usage[0].reset_at + 7200,
+        },
+        usage[1],
+      ]}
+    />
+  )
+  expect(screen.getByRole('progressbar', { name: 'gpt-4' })).toHaveAttribute(
+    'aria-valuenow',
+    '0'
+  )
+  expect(screen.getByRole('progressbar', { name: 'gpt-5' })).toHaveAttribute(
+    'aria-valuenow',
+    '20'
+  )
+})
+
+test('changing a model rule schedule hides saved progress until matching settings are returned', () => {
+  const usage = {
+    ...initialRule,
+    active: true,
+    limited: false,
+    used_usd: 4,
+    window_start: initialRule.start_time,
+    reset_at: initialRule.start_time + 7200,
+  }
+  render(<SpendLimitForm rules={[initialRule]} modelUsage={[usage]} />)
+  expect(screen.getByRole('progressbar', { name: 'gpt-4' })).toHaveAttribute(
+    'aria-valuenow',
+    '40'
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Reset period (hours)' }),
+    { target: { value: '6' } }
+  )
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
 })
 
 test('rejects zero amounts and fractional reset hours before saving', async () => {
