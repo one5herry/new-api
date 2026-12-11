@@ -142,11 +142,16 @@ func newSandboxTestRouter() *gin.Engine {
 		secretRoute.POST("/organizations/:organization_id/tokens", CreateSandboxToken)
 	}
 
+	keyControlRoute := router.Group("/api/sandbox")
+	keyControlRoute.Use(middleware.SandboxSecretAuth(), middleware.SandboxTokenAuthReadOnly())
+	{
+		keyControlRoute.PUT("/token/self", UpdateSandboxTokenSelf)
+		keyControlRoute.DELETE("/token/self", DeleteSandboxTokenSelf)
+	}
+
 	selfRoute := router.Group("/api/sandbox")
 	selfRoute.Use(middleware.SandboxTokenAuthReadOnly())
 	{
-		selfRoute.PUT("/token/self", UpdateSandboxTokenSelf)
-		selfRoute.DELETE("/token/self", DeleteSandboxTokenSelf)
 		selfRoute.GET("/log/self", GetSandboxLogSelf)
 		selfRoute.GET("/usage/token/", middleware.DisableCache(), GetSandboxTokenUsage)
 	}
@@ -438,7 +443,8 @@ func TestSandboxTokenSelfLifecycleAndLogs(t *testing.T) {
 		"remain_amount_usd": 3.25,
 		"expired_time":      newExpiredTime,
 	}, map[string]string{
-		"Authorization": "Bearer " + tokenData.Key,
+		"Authorization":    "Bearer " + tokenData.Key,
+		"X-Sandbox-Secret": common.SandboxSecret,
 	})
 	require.Equal(t, http.StatusOK, updateRecorder.Code)
 
@@ -558,7 +564,8 @@ func TestSandboxTokenSelfLifecycleAndLogs(t *testing.T) {
 	require.InDelta(t, 1.25, logData.UsageSummary.TotalAmountUSD, 0.000001)
 
 	deleteRecorder := performSandboxRequest(t, router, http.MethodDelete, "/api/sandbox/token/self", nil, map[string]string{
-		"Authorization": "Bearer " + tokenData.Key,
+		"Authorization":    "Bearer " + tokenData.Key,
+		"X-Sandbox-Secret": common.SandboxSecret,
 	})
 	require.Equal(t, http.StatusOK, deleteRecorder.Code)
 
@@ -573,4 +580,52 @@ func TestSandboxTokenSelfLifecycleAndLogs(t *testing.T) {
 	deletedToken := model.Token{}
 	require.NoError(t, model.DB.Unscoped().First(&deletedToken, tokenData.TokenID).Error)
 	require.True(t, deletedToken.DeletedAt.Valid)
+}
+
+func TestSandboxTokenSelfWriteRequiresSecret(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	seedSandboxUser(t)
+	createSandboxOrganizationForTest(t, router, "org-write-secret")
+	tokenData := createSandboxTokenForTest(t, router, "org-write-secret", gin.H{})
+
+	// An exhausted, disabled key must not be recovered or deleted without the secret.
+	require.NoError(t, model.DB.Model(&model.Token{}).
+		Where("id = ?", tokenData.TokenID).
+		Updates(map[string]any{"status": common.TokenStatusDisabled, "remain_quota": 0}).Error)
+
+	keyOnly := map[string]string{"Authorization": "Bearer " + tokenData.Key}
+	wrongSecret := map[string]string{"Authorization": "Bearer " + tokenData.Key, "X-Sandbox-Secret": "wrong"}
+	updateBody := gin.H{"remain_amount_usd": 999, "expired_time": -1}
+
+	for _, tc := range []struct {
+		name    string
+		method  string
+		body    any
+		headers map[string]string
+	}{
+		{"update with key only", http.MethodPut, updateBody, keyOnly},
+		{"update with wrong secret", http.MethodPut, updateBody, wrongSecret},
+		{"delete with key only", http.MethodDelete, nil, keyOnly},
+		{"delete with wrong secret", http.MethodDelete, nil, wrongSecret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := performSandboxRequest(t, router, tc.method, "/api/sandbox/token/self", tc.body, tc.headers)
+			require.Equal(t, http.StatusUnauthorized, recorder.Code)
+			response := decodeSandboxResponse(t, recorder)
+			assert.False(t, response.Success)
+			assert.NotContains(t, response.Message, "wrong")
+
+			token, err := model.GetTokenById(tokenData.TokenID)
+			require.NoError(t, err)
+			assert.Equal(t, common.TokenStatusDisabled, token.Status)
+			assert.Zero(t, token.RemainQuota)
+		})
+	}
+
+	// Read-only endpoints keep key-only authentication.
+	for _, target := range []string{"/api/sandbox/usage/token/", "/api/sandbox/log/self?p=1&size=10"} {
+		recorder := performSandboxRequest(t, router, http.MethodGet, target, nil, keyOnly)
+		assert.Equal(t, http.StatusOK, recorder.Code, target)
+	}
 }

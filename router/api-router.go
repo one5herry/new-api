@@ -307,11 +307,18 @@ func SetApiRouter(router *gin.Engine) {
 			sandboxRoute.POST("/organizations/:organization_id/tokens", controller.CreateSandboxToken)
 		}
 
+		// Changing or deleting a sandbox key requires both the key itself and the
+		// platform secret, because tenants can read the key inside their sandbox.
+		sandboxKeyControlRoute := apiRouter.Group("/sandbox")
+		sandboxKeyControlRoute.Use(middleware.CORS(), middleware.SandboxSecretAuth(), middleware.SandboxTokenAuthReadOnly())
+		{
+			sandboxKeyControlRoute.PUT("/token/self", controller.UpdateSandboxTokenSelf)
+			sandboxKeyControlRoute.DELETE("/token/self", controller.DeleteSandboxTokenSelf)
+		}
+
 		sandboxSelfRoute := apiRouter.Group("/sandbox")
 		sandboxSelfRoute.Use(middleware.CORS(), middleware.SandboxTokenAuthReadOnly())
 		{
-			sandboxSelfRoute.PUT("/token/self", controller.UpdateSandboxTokenSelf)
-			sandboxSelfRoute.DELETE("/token/self", controller.DeleteSandboxTokenSelf)
 			sandboxSelfRoute.GET("/log/self", controller.GetSandboxLogSelf)
 			sandboxSelfRoute.GET("/usage/token/", middleware.DisableCache(), controller.GetSandboxTokenUsage)
 		}

@@ -31,9 +31,26 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 - 不复用 `Authorization`
 - 仅用于服务间调用
 
-#### 2. 自助接口：当前 Key 自己调用自己
+#### 2. 控制面接口：当前 Key + 专用 Secret
 
-用于接口 `2`、`4`、`5` 和 `6`。
+用于接口 `2` 和 `4`。
+
+```http
+Authorization: Bearer sk-xxxxxxxx
+X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+```
+
+说明：
+
+- Key 会交给租户使用，租户可在沙盒内读到 Key，因此修改额度/有效期和删除 Key 必须同时携带平台专用 Secret
+- 先校验 `X-Sandbox-Secret`（与接口 `1`、`3` 使用同一个 Secret、同一套校验逻辑）；缺失或不匹配时返回 `401`，不区分“缺失”和“错误”，也不回显收到的值
+- Secret 通过后，再使用 `Authorization` 中的 Key 确定操作对象，后端使用 `SandboxTokenAuthReadOnly`，并校验当前 Key 存在沙盒组织关联
+- 即使 Key 已过期、耗尽或被禁用，平台仍可调用接口 `2` 完成恢复；Secret 不正确时不会修改 Key 的状态和额度
+- 若所属用户 `sandbox` 被禁用，则接口仍不可用
+
+#### 3. 自助接口：当前 Key 自己调用自己
+
+用于接口 `5` 和 `6`（只读）。
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
@@ -43,7 +60,7 @@ Authorization: Bearer sk-xxxxxxxx
 
 - 使用当前目标 Key 自己鉴权
 - 后端使用 `SandboxTokenAuthReadOnly`，并校验当前 Key 存在沙盒组织关联
-- 即使 Key 已过期、耗尽或被禁用，仍可调用接口 `2` 完成恢复，也可调用接口 `6` 查询余额
+- 即使 Key 已过期、耗尽或被禁用，仍可调用接口 `6` 查询余额
 - 但若所属用户 `sandbox` 被禁用，则接口仍不可用
 
 ### 数据表设计
@@ -241,7 +258,7 @@ curl -X POST "https://hk.apitoken.ai/api/sandbox/organizations" \
 
 ## 2. API Key 配置修改接口
 
-当前 Key 自己调用自己，修改自己的额度和有效期，并自动恢复可用状态。
+由平台使用当前 Key 和专用 Secret 调用，修改该 Key 的额度和有效期，并自动恢复可用状态。
 
 ### 请求
 
@@ -253,6 +270,7 @@ PUT /api/sandbox/token/self
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
+X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ```
 
 ### 请求体
@@ -302,6 +320,7 @@ Authorization: Bearer sk-xxxxxxxx
 
 ### 错误场景
 
+- `X-Sandbox-Secret` 缺失或不匹配（返回 `401`）
 - `Authorization` 缺失或格式错误
 - 当前 Key 不存在
 - `remain_amount_usd` 非法
@@ -314,6 +333,7 @@ Authorization: Bearer sk-xxxxxxxx
 curl -X PUT "https://hk.apitoken.ai/api/sandbox/token/self" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-xxxxxxxx" \
+  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf" \
   -d '{
     "remain_amount_usd": 5.0,
     "expired_time": 1783267200
@@ -449,7 +469,7 @@ curl -X POST "https://hk.apitoken.ai/api/sandbox/organizations/org-123456/tokens
 
 ## 4. API Key 删除接口
 
-当前 Key 自己调用自己，删除自己的 Key。
+由平台使用当前 Key 和专用 Secret 调用，删除该 Key。
 
 ### 请求
 
@@ -461,6 +481,7 @@ DELETE /api/sandbox/token/self
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
+X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ```
 
 ### 处理规则
@@ -486,6 +507,7 @@ Authorization: Bearer sk-xxxxxxxx
 
 ### 错误场景
 
+- `X-Sandbox-Secret` 缺失或不匹配（返回 `401`）
 - `Authorization` 缺失或格式错误
 - 当前 Key 不存在
 - `sandbox` 用户被禁用
@@ -494,7 +516,8 @@ Authorization: Bearer sk-xxxxxxxx
 
 ```bash
 curl -X DELETE "https://hk.apitoken.ai/api/sandbox/token/self" \
-  -H "Authorization: Bearer sk-xxxxxxxx"
+  -H "Authorization: Bearer sk-xxxxxxxx" \
+  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf"
 ```
 
 ---
@@ -772,23 +795,25 @@ curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
   }'
 ```
 
-### 4. 当前 Key 自助修改额度与有效期
+### 4. 修改当前 Key 的额度与有效期（Key + Secret）
 
 ```bash
 curl -X PUT "$BASE_URL/api/sandbox/token/self" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $SANDBOX_KEY" \
+  -H "X-Sandbox-Secret: $SECRET" \
   -d '{
     "remain_amount_usd": 3.25,
     "expired_time": 1783267200
   }'
 ```
 
-### 5. 当前 Key 自助删除
+### 5. 删除当前 Key（Key + Secret）
 
 ```bash
 curl -X DELETE "$BASE_URL/api/sandbox/token/self" \
-  -H "Authorization: Bearer $SANDBOX_KEY"
+  -H "Authorization: Bearer $SANDBOX_KEY" \
+  -H "X-Sandbox-Secret: $SECRET"
 ```
 
 ### 6. 查询当前 Key 的全部日志
@@ -821,9 +846,9 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 | 接口       | 方法       | 路径                                                   | 鉴权                             |
 | -------- | -------- | ---------------------------------------------------- | ------------------------------ |
 | 沙盒组织创建   | `POST`   | `/api/sandbox/organizations`                         | `X-Sandbox-Secret`             |
-| Key 配置修改 | `PUT`    | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` |
+| Key 配置修改 | `PUT`    | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` + `X-Sandbox-Secret` |
 | Key 创建   | `POST`   | `/api/sandbox/organizations/:organization_id/tokens` | `X-Sandbox-Secret`             |
-| Key 删除   | `DELETE` | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` |
+| Key 删除   | `DELETE` | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` + `X-Sandbox-Secret` |
 | Key 日志查询 | `GET`    | `/api/sandbox/log/self`                              | `Authorization: Bearer sk-...` |
 | Key 余额查询 | `GET`    | `/api/sandbox/usage/token/`                          | `Authorization: Bearer sk-...` |
 
@@ -832,8 +857,8 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 - 接口 `1` 只建组织，不建 Key
 - 接口 `3` 每次调用都新增一把 Key
 - 接口 `3` 不处理旧 Key
-- 接口 `2` 修改后自动恢复 Key 状态
-- 接口 `4` 删除当前 Key 自己
+- 接口 `2` 修改后自动恢复 Key 状态，需同时携带 Key 和 `X-Sandbox-Secret`
+- 接口 `4` 删除当前 Key，需同时携带 Key 和 `X-Sandbox-Secret`
 - 接口 `5` 只查当前 Key 自己的消费日志
 - 接口 `5` 支持独立的明细时间段和总用量统计时间段
 - 接口 `6` 只查当前 Key 自己的余额与累计已用额度，金额单位为 USD

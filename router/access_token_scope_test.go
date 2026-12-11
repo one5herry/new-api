@@ -71,10 +71,12 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/usage/token/",
 	"GET /api/log/token",
 	"GET /api/log/token/query",
-	"PUT /api/sandbox/token/self",
-	"DELETE /api/sandbox/token/self",
 	"GET /api/sandbox/log/self",
 	"GET /api/sandbox/usage/token/",
+
+	// API key plus dedicated sandbox shared-secret authentication.
+	"PUT /api/sandbox/token/self",
+	"DELETE /api/sandbox/token/self",
 
 	// Dedicated sandbox shared-secret authentication.
 	"POST /api/sandbox/organizations",
