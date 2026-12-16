@@ -16,6 +16,7 @@ type Token struct {
 	GiftGroup          string                     `json:"gift_group" gorm:"type:varchar(64)"`
 	GiftQuota          int                        `json:"gift_quota" gorm:"default:0"`
 	GiftUsedQuota      int                        `json:"gift_used_quota" gorm:"default:0"`
+	GiftGeneration     int64                      `json:"-" gorm:"default:0"`
 	RecordLastRequest  *bool                      `json:"record_last_request,omitempty"`
 	FixedResponse      *types.FixedResponseConfig `json:"fixed_response,omitempty" gorm:"serializer:json;type:text"`
 	Id                 int                        `json:"id"`

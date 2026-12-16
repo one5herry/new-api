@@ -140,6 +140,7 @@ func newSandboxTestRouter() *gin.Engine {
 	{
 		secretRoute.POST("/organizations", CreateSandboxOrganization)
 		secretRoute.POST("/organizations/:organization_id/tokens", CreateSandboxToken)
+		secretRoute.PUT("/organizations/:organization_id/tokens/:token_id/gift-quota", AdjustSandboxTokenGift)
 	}
 
 	keyControlRoute := router.Group("/api/sandbox")
@@ -786,4 +787,60 @@ func TestSandboxGiftCompatibilityAndPermissions(t *testing.T) {
 	assert.Empty(t, after.GiftGroup)
 	assert.Zero(t, after.RemainQuota)
 	assert.Equal(t, common.USDToQuota(0.5), after.GiftUsedQuota)
+}
+
+func TestSandboxGiftControlPlaneAdjustment(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	seedSandboxUser(t)
+	createSandboxOrganizationForTest(t, router, "org-gift-control")
+	tokenData := createSandboxTokenForTest(t, router, "org-gift-control", gin.H{"gift_group": "sandbox"})
+	path := fmt.Sprintf("/api/sandbox/organizations/org-gift-control/tokens/%d/gift-quota", tokenData.TokenID)
+	headers := map[string]string{"X-Sandbox-Secret": common.SandboxSecret}
+	request := gin.H{"operation_id": "grant-1", "mode": "set", "amount_usd": 1.25, "reason": "root normal quota"}
+
+	grant := performSandboxRequest(t, router, http.MethodPut, path, request, headers)
+	require.Equal(t, http.StatusOK, grant.Code, grant.Body.String())
+	grantResponse := decodeSandboxResponse(t, grant)
+	require.True(t, grantResponse.Success, grantResponse.Message)
+	var grantData struct {
+		BalanceQuota int     `json:"balance_quota"`
+		BalanceUSD   float64 `json:"balance_usd"`
+		Replayed     bool    `json:"replayed"`
+	}
+	require.NoError(t, common.Unmarshal(grantResponse.Data, &grantData))
+	assert.Equal(t, common.USDToQuota(1.25), grantData.BalanceQuota)
+	assert.Equal(t, 1.25, grantData.BalanceUSD)
+	assert.False(t, grantData.Replayed)
+
+	retry := performSandboxRequest(t, router, http.MethodPut, path, request, headers)
+	require.True(t, decodeSandboxResponse(t, retry).Success)
+	require.NoError(t, common.Unmarshal(decodeSandboxResponse(t, retry).Data, &grantData))
+	assert.True(t, grantData.Replayed)
+	assert.Equal(t, common.USDToQuota(1.25), grantData.BalanceQuota)
+
+	conflict := gin.H{"operation_id": "grant-1", "mode": "set", "amount_usd": 9, "reason": "changed payload"}
+	assert.False(t, decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodPut, path, conflict, headers)).Success)
+	precision := gin.H{"operation_id": "grant-fraction", "mode": "set", "amount_usd": 0.000001, "reason": "fractional internal quota"}
+	assert.False(t, decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodPut, path, precision, headers)).Success)
+
+	charge, err := model.ReserveTokenGift("sandbox-gift-control-pending", tokenData.TokenID, common.USDToQuota(0.5))
+	require.NoError(t, err)
+	clear := gin.H{"operation_id": "clear-1", "mode": "set", "amount_usd": 0, "reason": "expire sandbox gift balance"}
+	cleared := performSandboxRequest(t, router, http.MethodPut, path, clear, headers)
+	require.True(t, decodeSandboxResponse(t, cleared).Success, cleared.Body.String())
+	require.NoError(t, model.CloseTokenGift(charge.ID, 0, true))
+	token, err := model.GetTokenById(tokenData.TokenID)
+	require.NoError(t, err)
+	assert.Zero(t, token.GiftQuota, "an old asynchronous refund must not restore cleared gift balance")
+
+	otherOrganization := createSandboxOrganizationForTest(t, router, "org-gift-control-other")
+	_ = otherOrganization
+	other := createSandboxTokenForTest(t, router, "org-gift-control-other", gin.H{"gift_group": "sandbox"})
+	wrongOrgPath := fmt.Sprintf("/api/sandbox/organizations/org-gift-control/tokens/%d/gift-quota", other.TokenID)
+	wrongOrg := performSandboxRequest(t, router, http.MethodPut, wrongOrgPath, gin.H{"operation_id": "wrong-org", "mode": "set", "amount_usd": 1, "reason": "wrong org"}, headers)
+	assert.False(t, decodeSandboxResponse(t, wrongOrg).Success)
+
+	missingSecret := performSandboxRequest(t, router, http.MethodPut, path, gin.H{"operation_id": "no-secret", "mode": "set", "amount_usd": 1, "reason": "missing secret"}, nil)
+	assert.Equal(t, http.StatusUnauthorized, missingSecret.Code)
 }

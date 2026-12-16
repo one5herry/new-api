@@ -63,21 +63,45 @@ func TestGiftBillingMatrix(t *testing.T) {
 				sqlDB.SetMaxOpenConns(1)
 			}
 			t.Cleanup(func() { _ = sqlDB.Close() })
-			require.NoError(t, db.Migrator().DropTable(&model.TokenGiftEntry{}, &model.TokenGiftCharge{}, &model.Task{}, &model.Token{}, &model.User{}, &model.UserSubscription{}, &model.Ability{}))
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.UserSubscription{}, &model.Ability{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}))
+			require.NoError(t, db.Migrator().DropTable(&model.SandboxGiftOperation{}, &model.TokenGiftEntry{}, &model.TokenGiftCharge{}, &model.Task{}, &model.Token{}, &model.User{}, &model.UserSubscription{}, &model.Ability{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.UserSubscription{}, &model.Ability{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}, &model.SandboxGiftOperation{}))
 			// Simulate upgrading the preceding token schema with live rows and its unique key index.
-			for _, column := range []string{"gift_group", "gift_quota", "gift_used_quota"} {
+			for _, column := range []string{"gift_group", "gift_quota", "gift_used_quota", "gift_generation"} {
 				require.NoError(t, db.Migrator().DropColumn(&model.Token{}, column))
 			}
+			require.NoError(t, db.Migrator().DropColumn(&model.TokenGiftCharge{}, "gift_generation"))
 			require.NoError(t, db.Table("tokens").Create(map[string]any{"user_id": 9, "key": "legacy-key", "name": "legacy"}).Error)
 			for range 2 {
-				require.NoError(t, db.AutoMigrate(&model.Token{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}))
+				require.NoError(t, db.AutoMigrate(&model.Token{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}, &model.SandboxGiftOperation{}))
 			}
 			var legacy model.Token
 			require.NoError(t, db.Where("name = ?", "legacy").First(&legacy).Error)
 			assert.Equal(t, 0, legacy.GiftQuota)
 			assert.Empty(t, legacy.GiftGroup)
 			assert.Error(t, db.Create(&model.Token{Key: "legacy-key"}).Error)
+			t.Run("sandbox_adjustment_is_idempotent_and_invalidates_old_refunds", func(t *testing.T) {
+				token := model.Token{UserId: 9, Key: common.GetRandomString(32), GiftGroup: "gift", GiftQuota: 100}
+				require.NoError(t, db.Create(&token).Error)
+				charge, err := model.ReserveTokenGift("sandbox-generation-"+common.GetRandomString(8), token.Id, 80)
+				require.NoError(t, err)
+				balance, replayed, err := model.SetSandboxTokenGiftQuota("org-generation", "set-one", &token, token.Id, 150, "set", "root quota")
+				require.NoError(t, err)
+				assert.Equal(t, 150, balance)
+				assert.False(t, replayed)
+				balance, replayed, err = model.SetSandboxTokenGiftQuota("org-generation", "set-one", &token, token.Id, 150, "set", "root quota")
+				require.NoError(t, err)
+				assert.Equal(t, 150, balance)
+				assert.True(t, replayed)
+				_, _, err = model.SetSandboxTokenGiftQuota("org-generation", "set-one", &token, token.Id, 0, "set", "different request")
+				assert.ErrorContains(t, err, "different request")
+				_, _, err = model.SetSandboxTokenGiftQuota("org-generation", "clear-one", &token, token.Id, 0, "set", "clear")
+				require.NoError(t, err)
+				require.NoError(t, model.CloseTokenGift(charge.ID, 0, true))
+				var stored model.Token
+				require.NoError(t, db.First(&stored, token.Id).Error)
+				assert.Zero(t, stored.GiftQuota)
+				assert.Equal(t, 80, stored.GiftUsedQuota)
+			})
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"gift":1,"other":2}`))
 			setting.UpdateUserUsableGroupsByJSONString(`{"default":"","gift":"","other":"","auto":""}`)
 			require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "allowed", ChannelId: 1, Enabled: true}).Error)

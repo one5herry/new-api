@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -41,6 +42,13 @@ type sandboxTokenUpdateRequest struct {
 	sandboxGiftRequest
 	RemainAmountUSD *float64 `json:"remain_amount_usd"`
 	ExpiredTime     *int64   `json:"expired_time"`
+}
+
+type sandboxGiftAdjustmentRequest struct {
+	OperationID string            `json:"operation_id"`
+	Mode        string            `json:"mode"`
+	AmountUSD   common.RawMessage `json:"amount_usd"`
+	Reason      string            `json:"reason"`
 }
 
 // Raw messages distinguish omission from null and explicit zero. Gift balances
@@ -238,6 +246,98 @@ func CreateSandboxOrganization(c *gin.Context) {
 		"created":         created,
 		"created_time":    organization.CreatedTime,
 		"updated_time":    organization.UpdatedTime,
+	})
+}
+
+// AdjustSandboxTokenGift applies an organization-scoped gift balance change.
+// The operation key is durable so sandbox retries cannot grant twice.
+func AdjustSandboxTokenGift(c *gin.Context) {
+	organizationID := strings.TrimSpace(c.Param("organization_id"))
+	tokenID, err := strconv.Atoi(c.Param("token_id"))
+	if organizationID == "" || err != nil || tokenID <= 0 {
+		common.ApiErrorMsg(c, "organization_id 或 token_id 无效")
+		return
+	}
+	var req sandboxGiftAdjustmentRequest
+	if err := bindSandboxJSON(c, &req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	req.OperationID = strings.TrimSpace(req.OperationID)
+	req.Mode = strings.TrimSpace(req.Mode)
+	req.Reason = strings.TrimSpace(req.Reason)
+	if req.OperationID == "" || len(req.OperationID) > 128 || req.Reason == "" || len(req.Reason) > 500 || (req.Mode != "set" && req.Mode != "delta") {
+		common.ApiErrorMsg(c, "operation_id、reason 或 mode 无效")
+		return
+	}
+	if common.GetJsonType(req.AmountUSD) != "number" {
+		common.ApiErrorMsg(c, "amount_usd 必须是数字")
+		return
+	}
+	amountUSD, err := decimal.NewFromString(string(req.AmountUSD))
+	if err != nil || amountUSD.Abs().GreaterThan(decimal.NewFromInt(maxAmountUSD)) {
+		common.ApiErrorMsg(c, "amount_usd 超出允许范围")
+		return
+	}
+	if req.Mode == "set" && amountUSD.IsNegative() {
+		common.ApiErrorMsg(c, "set 模式的 amount_usd 不能小于 0")
+		return
+	}
+	quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+	if !quotaPerUnit.IsPositive() {
+		common.ApiErrorMsg(c, "额度换算配置无效")
+		return
+	}
+	quotaAmount := amountUSD.Mul(quotaPerUnit)
+	if !quotaAmount.IsInteger() {
+		common.ApiErrorMsg(c, "amount_usd 精度超过当前额度单位")
+		return
+	}
+	amountQuota, err := common.WalletQuotaFromDecimalStrict(quotaAmount)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	organization, err := model.GetSandboxOrganizationByOrganizationID(organizationID)
+	if err != nil {
+		common.ApiErrorMsg(c, "organization_id 不存在")
+		return
+	}
+	relation, err := model.GetSandboxOrgTokenByTokenID(tokenID)
+	if err != nil || relation.SandboxOrganizationId != organization.Id {
+		common.ApiErrorMsg(c, "token 不属于该沙盒组织")
+		return
+	}
+	token, err := model.GetTokenById(tokenID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	user, err := model.GetUserById(token.UserId, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if user.Username != sandboxUserName {
+		common.ApiErrorMsg(c, "token 不是沙盒 key")
+		return
+	}
+	if err := service.ValidateTokenGiftBinding(user.Group, token); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	balance, replayed, err := model.SetSandboxTokenGiftQuota(organizationID, req.OperationID, token, tokenID, amountQuota, req.Mode, req.Reason)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"organization_id": organizationID,
+		"token_id":        tokenID,
+		"mode":            req.Mode,
+		"balance_quota":   balance,
+		"balance_usd":     common.QuotaToUSD(int64(balance)),
+		"replayed":        replayed,
 	})
 }
 

@@ -828,6 +828,84 @@ curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
 
 ---
 
+## 7. 按组织调整指定 Key 的赠金额度
+
+可信沙盒控制面使用此接口为组织关联的指定 Key 设置赠金余额，或按 USD 增减余额。它不读取“根 Key”额度；调用方根据根 Key 采用的正常额度规则计算目标美元金额，并显式传入 `amount_usd`。默认 `QuotaPerUnit = 500000` 时，`1 USD = 500000 quota`。
+
+```http
+PUT /api/sandbox/organizations/{organization_id}/tokens/{token_id}/gift-quota
+X-Sandbox-Secret: <platform secret>
+Content-Type: application/json
+```
+
+请求体：
+
+```json
+{
+  "operation_id": "org-123456-key-42-rotation-7",
+  "mode": "set",
+  "amount_usd": 5.0,
+  "reason": "Match the root key normal quota"
+}
+```
+
+- `operation_id` 是组织范围内的幂等键，最多 128 个字符。相同键和相同请求重试会返回首次结果；相同键用于不同目标、金额、模式或原因时会被拒绝。
+- `mode` 为 `set` 或 `delta`。`set` 绝对设置赠金余额，`amount_usd: 0` 会清零；`delta` 按 USD 增减当前余额，可传负数扣减，但结果不能小于零。
+- `amount_usd` 必须是 JSON 数字，服务端按当前 `QuotaPerUnit` 精确换算。若换算结果不是整数内部 quota 单位，或超过安全额度范围，服务端拒绝请求。
+- `reason` 必填，最多 500 个字符，会写入赠金审计记录。
+- URL 中的组织和 token 都在服务端校验关联关系。目标 Key 仍须有有效 `gift_group`，且赠金组继续遵守普通组的倍率与模型子集规则。接口不接受或写入 `gift_used_quota`。
+- 每次新的 `set` 或 `delta` 都会建立新的赠金代次。已经预扣的旧请求仍可结算正常额度；之后到达的旧异步退款不会恢复已被重设或清零的赠金。该代次切换与余额、操作幂等记录、审计记录处于同一数据库事务中。
+- 该接口仅使用平台 `X-Sandbox-Secret`，不使用用户 Key 的 AdminAuth API。轮换或过期后，调用方可针对组织关联的目标 `token_id` 使用新的 `operation_id` 调整余额；对同一轮换重试时复用原 `operation_id`。
+
+成功响应中的 `balance_quota` 是内部单位，`balance_usd` 是 USD，`replayed` 表示此次响应来自幂等重试：
+
+```json
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "organization_id": "org-123456",
+    "token_id": 42,
+    "mode": "set",
+    "balance_quota": 2500000,
+    "balance_usd": 5,
+    "replayed": false
+  }
+}
+```
+
+发放或轮换额度：
+
+```bash
+curl -X PUT "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens/42/gift-quota" \
+  -H "Content-Type: application/json" \
+  -H "X-Sandbox-Secret: $SECRET" \
+  -d '{
+    "operation_id": "org-123456-key-42-rotation-7",
+    "mode": "set",
+    "amount_usd": 5.0,
+    "reason": "Match the root key normal quota"
+  }'
+```
+
+清零已过期额度：
+
+```bash
+curl -X PUT "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens/42/gift-quota" \
+  -H "Content-Type: application/json" \
+  -H "X-Sandbox-Secret: $SECRET" \
+  -d '{
+    "operation_id": "org-123456-key-42-expiry-8",
+    "mode": "set",
+    "amount_usd": 0,
+    "reason": "Clear expired sandbox gift balance"
+  }'
+```
+
+重试时需原样保留 `operation_id` 和请求参数。完成新的有效期/Key 轮换操作后使用新的幂等键。
+
+---
+
 ## 测试 Curl 汇总
 
 建议先准备环境变量：
@@ -941,6 +1019,7 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 | 接口       | 方法       | 路径                                                   | 鉴权                             |
 | -------- | -------- | ---------------------------------------------------- | ------------------------------ |
 | 沙盒组织创建   | `POST`   | `/api/sandbox/organizations`                         | `X-Sandbox-Secret`             |
+| 指定 Key 赠金调整 | `PUT` | `/api/sandbox/organizations/:organization_id/tokens/:token_id/gift-quota` | `X-Sandbox-Secret` |
 | Key 配置修改 | `PUT`    | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` + `X-Sandbox-Secret` |
 | Key 创建   | `POST`   | `/api/sandbox/organizations/:organization_id/tokens` | `X-Sandbox-Secret`             |
 | Key 删除   | `DELETE` | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` + `X-Sandbox-Secret` |

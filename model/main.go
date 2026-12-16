@@ -345,6 +345,7 @@ func migrateDB() error {
 		&Token{},
 		&TokenGiftCharge{},
 		&TokenGiftEntry{},
+		&SandboxGiftOperation{},
 		&TokenLastRequest{},
 		&User{},
 		&UserSession{},
