@@ -81,6 +81,7 @@ var accessTokenExemptRoutes = []string{
 	// Dedicated sandbox shared-secret authentication.
 	"POST /api/sandbox/organizations",
 	"POST /api/sandbox/organizations/:organization_id/tokens",
+	"PUT /api/sandbox/organizations/:organization_id/tokens/:token_id/gift-quota",
 }
 
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside

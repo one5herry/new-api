@@ -308,6 +308,7 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			sandboxRoute.POST("/organizations", controller.CreateSandboxOrganization)
 			sandboxRoute.POST("/organizations/:organization_id/tokens", controller.CreateSandboxToken)
+			sandboxRoute.PUT("/organizations/:organization_id/tokens/:token_id/gift-quota", controller.AdjustSandboxTokenGift)
 		}
 
 		// Changing or deleting a sandbox key requires both the key itself and the
