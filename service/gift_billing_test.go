@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -63,8 +64,8 @@ func TestGiftBillingMatrix(t *testing.T) {
 				sqlDB.SetMaxOpenConns(1)
 			}
 			t.Cleanup(func() { _ = sqlDB.Close() })
-			require.NoError(t, db.Migrator().DropTable(&model.SandboxGiftOperation{}, &model.TokenGiftEntry{}, &model.TokenGiftCharge{}, &model.Task{}, &model.Token{}, &model.User{}, &model.UserSubscription{}, &model.Ability{}))
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.UserSubscription{}, &model.Ability{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}, &model.SandboxGiftOperation{}))
+			require.NoError(t, db.Migrator().DropTable(&model.Log{}, &model.Channel{}, &model.SandboxGiftOperation{}, &model.TokenGiftEntry{}, &model.TokenGiftCharge{}, &model.Task{}, &model.Token{}, &model.User{}, &model.SubscriptionPreConsumeRecord{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.Ability{}))
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Channel{}, &model.User{}, &model.Token{}, &model.Task{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.Ability{}, &model.TokenGiftCharge{}, &model.TokenGiftEntry{}, &model.SandboxGiftOperation{}))
 			// Simulate upgrading the preceding token schema with live rows and its unique key index.
 			for _, column := range []string{"gift_group", "gift_quota", "gift_used_quota", "gift_generation"} {
 				require.NoError(t, db.Migrator().DropColumn(&model.Token{}, column))
@@ -210,6 +211,128 @@ func TestGiftBillingMatrix(t *testing.T) {
 				_, _, err = model.ReconcileGiftTask(&task, 50)
 				assert.ErrorContains(t, err, "not settled")
 			})
+			for _, async := range []bool{false, true} {
+				for _, source := range []string{BillingSourceWallet, BillingSourceSubscription} {
+					for _, newGift := range []int{0, 55} {
+						for _, tc := range []struct {
+							name                    string
+							reserve, actual, normal int
+						}{
+							{"mixed_partial", 100, 20, 0},
+							{"mixed_zero", 100, 0, 0},
+							{"mixed_extra", 100, 120, 40},
+							{"gift_only", 80, 20, 0},
+						} {
+							t.Run(fmt.Sprintf("generation_change/async=%t/%s/set=%d/%s", async, source, newGift, tc.name), func(t *testing.T) {
+								user := model.User{AffCode: common.GetRandomString(16), Username: "generation-" + common.GetRandomString(8), Quota: 1000, Group: "default", Status: common.UserStatusEnabled}
+								require.NoError(t, db.Create(&user).Error)
+								token := model.Token{UserId: user.Id, Key: common.GetRandomString(32), Group: "default", GiftGroup: "gift", GiftQuota: 80, RemainQuota: 1000, ExpiredTime: -1, Status: common.TokenStatusEnabled}
+								require.NoError(t, db.Create(&token).Error)
+								pref := "wallet_only"
+								var sub model.UserSubscription
+								if source == BillingSourceSubscription {
+									pref = "subscription_only"
+									plan := model.SubscriptionPlan{Title: "generation", QuotaResetPeriod: model.SubscriptionResetNever}
+									require.NoError(t, db.Create(&plan).Error)
+									model.InvalidateSubscriptionPlanCache(plan.Id)
+									// Another request's usage must never be refunded by this charge.
+									sub = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, Status: "active", AmountTotal: 1000, AmountUsed: 7, StartTime: common.GetTimestamp(), EndTime: common.GetTimestamp() + 86400}
+									require.NoError(t, db.Create(&sub).Error)
+								}
+								c, _ := gin.CreateTestContext(httptest.NewRecorder())
+								c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+								c.Set(giftRouteContextKey, "gift")
+								info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, UserGroup: "default", UsingGroup: "gift", RequestId: common.GetUUID(), UserSetting: dto.UserSetting{BillingPreference: pref}}
+								session, apiErr := NewBillingSession(c, info, tc.reserve)
+								require.Nil(t, apiErr)
+								var reserved model.Token
+								require.NoError(t, db.First(&reserved, token.Id).Error)
+								assert.Equal(t, 1000-(tc.reserve-80), reserved.RemainQuota)
+								assert.Equal(t, tc.reserve-80, reserved.UsedQuota)
+								assert.Equal(t, 80, reserved.GiftUsedQuota)
+								var task model.Task
+								var channel model.Channel
+								if async {
+									// Submission closes the synchronous reservation before polling.
+									require.NoError(t, session.Settle(tc.reserve))
+									channel = model.Channel{Name: "generation", Key: "test", UsedQuota: int64(tc.reserve)}
+									require.NoError(t, db.Create(&channel).Error)
+									require.NoError(t, db.Model(&user).Update("used_quota", tc.reserve).Error)
+									task = model.Task{TaskID: common.GetUUID(), UserId: user.Id, ChannelId: channel.Id, Quota: tc.reserve, PrivateData: model.TaskPrivateData{GiftChargeID: info.GiftChargeID, BillingSource: info.BillingSource, SubscriptionId: info.SubscriptionId, TokenId: token.Id, GiftBillingPreference: pref}}
+									require.NoError(t, db.Create(&task).Error)
+								}
+								balance, replayed, err := model.SetSandboxTokenGiftQuota("generation-"+token.Key, "set", &token, token.Id, newGift, "set", "replace gift bucket")
+								require.NoError(t, err)
+								assert.Equal(t, newGift, balance)
+								assert.False(t, replayed)
+								normal := tc.normal
+								for range 2 {
+									if async {
+										// Use a stale task snapshot too: persisted state is the authority.
+										stale := task
+										stale.Quota = tc.reserve
+										if tc.actual == 0 {
+											assert.True(t, RefundTaskQuota(context.Background(), &stale, "generation refund"))
+										} else {
+											RecalculateTaskQuota(context.Background(), &stale, tc.actual, common.NewMessage("generation settlement"))
+										}
+										delta, normalDelta, err := model.ReconcileGiftTask(&stale, tc.actual)
+										assert.NoError(t, err)
+										assert.Zero(t, delta)
+										assert.Zero(t, normalDelta)
+										require.NoError(t, db.First(&task, task.ID).Error)
+										assert.Equal(t, tc.actual, task.Quota)
+										require.NoError(t, db.First(&channel, channel.Id).Error)
+										assert.Equal(t, int64(tc.actual), channel.UsedQuota)
+									} else {
+										assert.NoError(t, session.Settle(tc.actual))
+										session.Refund(c)
+										assert.False(t, session.NeedsRefund())
+										assert.Equal(t, normal, info.NormalQuota)
+										assert.Equal(t, tc.actual-normal, info.GiftQuota)
+										assert.Equal(t, tc.actual, info.FinalPreConsumedQuota)
+									}
+									var got model.Token
+									require.NoError(t, db.First(&got, token.Id).Error)
+									assert.Equal(t, newGift, got.GiftQuota)
+									assert.Equal(t, int64(1), got.GiftGeneration)
+									assert.Equal(t, 80, got.GiftUsedQuota)
+									assert.Equal(t, 1000-normal, got.RemainQuota)
+									assert.Equal(t, normal, got.UsedQuota)
+									var gotUser model.User
+									require.NoError(t, db.First(&gotUser, user.Id).Error)
+									if async {
+										assert.Equal(t, tc.actual, gotUser.UsedQuota)
+										var logCount int64
+										require.NoError(t, db.Model(&model.Log{}).Where("user_id = ?", user.Id).Count(&logCount).Error)
+										assert.Equal(t, int64(1), logCount, "retries do not duplicate task accounting logs")
+									}
+									if source == BillingSourceSubscription {
+										require.NoError(t, db.First(&sub, sub.Id).Error)
+										assert.Equal(t, int64(7+normal), sub.AmountUsed)
+										assert.Equal(t, 1000, gotUser.Quota)
+									} else {
+										assert.Equal(t, 1000-normal, gotUser.Quota)
+									}
+									var charge model.TokenGiftCharge
+									require.NoError(t, db.First(&charge, "id = ?", info.GiftChargeID).Error)
+									assert.Equal(t, int64(0), charge.GiftGeneration)
+									assert.Equal(t, 80, charge.GiftQuota, "historical gift debit is retained without restoring the old bucket")
+									assert.Equal(t, normal, charge.NormalQuota)
+									state := "settled"
+									if async && tc.actual == 0 {
+										state = "refunded"
+									}
+									assert.Equal(t, state, charge.State)
+									var giftEntries int64
+									require.NoError(t, db.Model(&model.TokenGiftEntry{}).Where("charge_id = ?", charge.ID).Count(&giftEntries).Error)
+									assert.Equal(t, int64(1), giftEntries, "settlement never writes into the replacement bucket")
+								}
+							})
+						}
+					}
+				}
+			}
 			t.Run("concurrent_isolation_refund", func(t *testing.T) {
 				token := model.Token{UserId: 1, Key: common.GetRandomString(32), GiftGroup: "gift", GiftQuota: 100, RemainQuota: 1000, ExpiredTime: -1, Status: common.TokenStatusEnabled}
 				require.NoError(t, db.Create(&token).Error)

@@ -191,6 +191,8 @@ func ReserveTokenGift(id string, tokenID, target int) (*TokenGiftCharge, error) 
 
 func reconcileTokenGift(tx *gorm.DB, token *Token, charge *TokenGiftCharge, target int, operation string) error {
 	if charge.GiftGeneration != token.GiftGeneration {
+		// Keep the historical debit without touching the replacement bucket.
+		// Callers must floor the remaining normal share at zero.
 		return nil
 	}
 	gift := min(target, charge.GiftQuota+max(0, token.GiftQuota))
@@ -275,7 +277,9 @@ func ReconcileGiftTask(task *Task, target int) (int, int, error) {
 		if err := reconcileTokenGift(tx, &token, &charge, target, "settle"); err != nil {
 			return err
 		}
-		normal := target - charge.GiftQuota
+		// An old generation's gift debit can exceed the new target, but it
+		// cannot become a credit to the wallet, subscription, or normal token quota.
+		normal := max(0, target-charge.GiftQuota)
 		normalDelta = normal - charge.NormalQuota
 		if normalDelta > 0 && charge.NormalQuota == 0 && stored.PrivateData.SubscriptionId == 0 {
 			pref := common.NormalizeBillingPreference(stored.PrivateData.GiftBillingPreference)

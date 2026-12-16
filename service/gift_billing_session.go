@@ -2,12 +2,13 @@ package service
 
 import (
 	"errors"
+	"net/http"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
-	"net/http"
 )
 
 func NewBillingSession(c *gin.Context, info *relaycommon.RelayInfo, quota int) (*BillingSession, *types.NewAPIError) {
@@ -28,8 +29,10 @@ func NewBillingSession(c *gin.Context, info *relaycommon.RelayInfo, quota int) (
 
 func (s *BillingSession) syncGiftInfo() {
 	info := s.relayInfo
-	info.GiftQuota = s.giftReserved
-	info.NormalQuota = s.preConsumedQuota - s.giftReserved
+	// The historical gift debit can exceed actual usage after a generation
+	// change. Relay/log fields describe final usage, not the expired reservation.
+	info.GiftQuota = min(s.preConsumedQuota, s.giftReserved)
+	info.NormalQuota = max(0, s.preConsumedQuota-s.giftReserved)
 	info.FinalPreConsumedQuota = s.preConsumedQuota
 	if s.normal != nil {
 		info.BillingSource = s.normalInfo.BillingSource
@@ -62,7 +65,7 @@ func (s *BillingSession) reserveGiftLocked(target int) error {
 	if err != nil {
 		return err
 	}
-	normal := target - charge.GiftQuota
+	normal := max(0, target-charge.GiftQuota)
 	if normal > 0 {
 		if s.normal == nil {
 			var apiErr *types.NewAPIError
@@ -108,7 +111,7 @@ func (s *BillingSession) settleGift(actual int) error {
 			return err
 		}
 	}
-	normal := actual - s.giftReserved
+	normal := max(0, actual-s.giftReserved)
 	if !s.fundingSettled {
 		if s.normal != nil {
 			if err := s.normal.Settle(normal); err != nil {
