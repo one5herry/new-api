@@ -521,6 +521,7 @@ func tokenAuthReadOnly(allowDisabled bool) func(c *gin.Context) {
 
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
+		c.Set("token_gift_group", token.GiftGroup)
 		c.Set("token_key", token.Key)
 		c.Next()
 	}

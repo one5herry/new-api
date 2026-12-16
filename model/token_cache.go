@@ -75,7 +75,8 @@ if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
 if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('HSETNX', KEYS[1], 'FixedResponse', ARGV[18])
+  redis.call('HSETNX', KEYS[1], 'GiftGroup', ARGV[20])
+redis.call('HSETNX', KEYS[1], 'FixedResponse', ARGV[18])
   redis.call('HSETNX', KEYS[1], 'RecordLastRequest', ARGV[19])
   redis.call('EXPIRE', KEYS[1], ARGV[17])
   return 2
@@ -86,7 +87,7 @@ redis.call('HSET', KEYS[1],
   'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
   'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
   'AutoGroups', ARGV[14], 'RemainQuota', ARGV[15], 'UsedQuota', ARGV[16],
-  'FixedResponse', ARGV[18], 'RecordLastRequest', ARGV[19])
+  'FixedResponse', ARGV[18], 'RecordLastRequest', ARGV[19], 'GiftGroup', ARGV[20])
 redis.call('EXPIRE', KEYS[1], ARGV[17])
 return 1`
 
@@ -98,7 +99,7 @@ return 1`
 		strconv.FormatBool(token.UnlimitedQuota), strconv.FormatBool(token.ModelLimitsEnabled),
 		token.ModelLimits, allowIps, token.Group, strconv.FormatBool(token.CrossGroupRetry),
 		token.AutoGroups, token.RemainQuota, token.UsedQuota,
-		tokenCacheTTLSeconds(), string(fixedResponse), recordLastRequest,
+		tokenCacheTTLSeconds(), string(fixedResponse), recordLastRequest, token.GiftGroup,
 	).Int()
 }
 
@@ -113,6 +114,13 @@ func cacheGetTokenByKey(key string) (*Token, error) {
 	}
 	if token.Id <= 0 {
 		return nil, fmt.Errorf("token cache is incomplete")
+	}
+	if token.GiftGroup != "" {
+		var gift Token
+		if err := DB.Select("gift_group", "gift_quota", "gift_used_quota").First(&gift, token.Id).Error; err != nil {
+			return nil, err
+		}
+		token.GiftGroup, token.GiftQuota, token.GiftUsedQuota = gift.GiftGroup, gift.GiftQuota, gift.GiftUsedQuota
 	}
 	token.Key = key
 	return &token, nil

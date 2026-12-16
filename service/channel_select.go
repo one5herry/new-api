@@ -281,6 +281,10 @@ type ChannelSelectError struct {
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
+	if group := c.GetString(giftRouteContextKey); group != "" {
+		retry.TokenGroup = group
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+	}
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -292,6 +296,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		channel, err := model.CacheGetChannel(pin.ChannelId)
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
+		}
+		if group := c.GetString(giftRouteContextKey); group != "" && !model.IsChannelEnabledForGroupModel(group, modelName, channel.Id) {
+			return nil, "", &ChannelSelectError{StatusCode: http.StatusForbidden, Message: "Pinned channel is unavailable in the gift group"}
 		}
 		if channel.Status != common.ChannelStatusEnabled {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)

@@ -48,6 +48,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		}
 	}
 	other := model.NewLogOther()
+	appendBillingInfo(info, other)
 	other.SetPublic("is_task", true)
 	other.SetPublic("request_path", c.Request.URL.Path)
 	if taskDeliveredInline(c, task) {
@@ -174,6 +175,13 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 			setTaskImageCount(other, priceData.OtherRatios()["image_count"])
 		}
 	}
+	if task.PrivateData.GiftChargeID != "" {
+		var charge model.TokenGiftCharge
+		if err := model.DB.First(&charge, "id = ?", task.PrivateData.GiftChargeID).Error; err == nil {
+			other.SetPublic("gift_quota", charge.GiftQuota)
+			other.SetPublic("normal_quota", charge.NormalQuota)
+		}
+	}
 	props := task.Properties
 	if props.UpstreamModelName != "" && props.UpstreamModelName != props.OriginModelName {
 		other.SetPublic("is_model_mapped", true)
@@ -266,15 +274,29 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		return true
 	}
 
-	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
-		logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
-		return false
+	giftTask := task.PrivateData.GiftChargeID != ""
+	if giftTask {
+		delta, _, err := model.ReconcileGiftTask(task, 0)
+		if err != nil {
+			logger.LogError(ctx, "gift task refund failed: "+err.Error())
+			return false
+		}
+		quota = -delta
+		if quota == 0 {
+			return true
+		}
 	}
+	// 1. 退还资金来源（钱包或订阅）
+	if !giftTask {
+		if err := taskAdjustFunding(task, -quota); err != nil {
+			logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
+			return false
+		}
 
-	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
+		// 2. 退还令牌额度
+		taskAdjustTokenQuota(ctx, task, -quota)
 
+	}
 	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
 	model.UpdateUserUsedQuota(task.UserId, -quota)
 	model.UpdateChannelUsedQuota(task.ChannelId, -quota, model.ChannelModelSpendEvent{Model: taskModelName(task), Time: task.SubmitTime})
@@ -297,8 +319,10 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	// 5. 资金退款完成后再清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
+	if !giftTask {
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
+		}
 	}
 	return true
 }
@@ -328,20 +352,34 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		reason.Error(),
 	))
 
+	giftTask := task.PrivateData.GiftChargeID != ""
+	if giftTask {
+		delta, _, err := model.ReconcileGiftTask(task, actualQuota)
+		if err != nil {
+			logger.LogError(ctx, "gift task settlement failed: "+err.Error())
+			return
+		}
+		quotaDelta = delta
+		if quotaDelta == 0 {
+			return
+		}
+	}
 	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
-		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
-		return
+	if !giftTask {
+		if err := taskAdjustFunding(task, quotaDelta); err != nil {
+			logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
+			return
+		}
+
+		// 调整令牌额度
+		taskAdjustTokenQuota(ctx, task, quotaDelta)
+
+		task.Quota = actualQuota
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+		}
+
 	}
-
-	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
-
-	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
-	}
-
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
 	model.UpdateUserUsedQuota(task.UserId, quotaDelta)
 	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta, model.ChannelModelSpendEvent{Model: taskModelName(task), Time: task.SubmitTime})

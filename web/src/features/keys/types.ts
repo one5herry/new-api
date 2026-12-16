@@ -44,6 +44,9 @@ export const apiKeySchema = z.object({
   expired_time: z.number(), // -1 for never expires
   created_time: z.number(),
   accessed_time: z.number(),
+  gift_group: z.string().nullish().default(''),
+  gift_quota: z.number().optional().default(0),
+  gift_used_quota: z.number().optional().default(0),
   group: z.string().nullish().default(''),
   auto_groups: z.array(z.string()).nullish().default(null),
   cross_group_retry: z
@@ -105,6 +108,7 @@ export interface ApiKeyFormData {
   model_limits: string
   allow_ips: string
   group: string
+  gift_group: string
   auto_groups: string[]
   cross_group_retry: boolean
 }

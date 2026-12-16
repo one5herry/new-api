@@ -63,7 +63,7 @@ func Distribute() func(c *gin.Context) {
 		fixedResponse := enabled && config.Enabled && hosttypes.IsFixedResponsePath(c.Request.URL.Path)
 		// Preserve model permissions when bypassing channel selection.
 		modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-		if modelLimitEnable && (!pinned || fixedResponse) {
+		if modelLimitEnable && (!pinned || fixedResponse || c.GetString("token_gift_group") != "") {
 			s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
 			if !ok {
 				// token model limit is empty, all models are not allowed
@@ -79,6 +79,14 @@ func Distribute() func(c *gin.Context) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
 				return
 			}
+		}
+
+		if apiErr := service.PrepareTokenGiftRoute(c, modelRequest.Model); apiErr != nil {
+			abortWithOpenAiMessage(c, apiErr.StatusCode, apiErr.Error(), apiErr.GetErrorCode())
+			return
+		}
+		if giftGroup := c.GetString("token_gift_route_group"); giftGroup != "" && giftGroup != gateGroup && checkClaudeCodeRequest(c, giftGroup, modelRequest.Model) {
+			return
 		}
 
 		if fixedResponse {

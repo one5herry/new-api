@@ -136,3 +136,45 @@ export async function getTokenLastRequest(
   if (!response.data.success) throw new Error(response.data.message)
   return response.data.data ?? null
 }
+
+export interface TokenGiftConfig {
+  user_group: string
+  groups: Record<string, { ratio: number; models: string[] }>
+}
+
+export async function getTokenGiftConfig(): Promise<
+  ApiResponse<TokenGiftConfig>
+> {
+  return (await api.get('/api/token/gift-config')).data
+}
+
+export interface TokenGiftEntry {
+  id: number
+  actor_id: number
+  operation: string
+  delta: number
+  balance: number
+  reason: string
+  created_at: number
+}
+
+export async function getTokenGiftEntries(
+  id: number,
+  page: number
+): Promise<ApiResponse<{ items: TokenGiftEntry[]; total: number }>> {
+  return (await api.get(`/api/token/${id}/gift-entries?p=${page}&size=10`)).data
+}
+
+export async function adjustTokenGift(
+  tokenId: number,
+  delta: number,
+  reason: string
+): Promise<ApiResponse> {
+  return (
+    await api.post('/api/token/gift-adjust', {
+      token_id: tokenId,
+      delta,
+      reason,
+    })
+  ).data
+}

@@ -42,7 +42,7 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetGroupEnabledModels(group string) []string {
 	var models []string
 	// Find distinct models
-	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
+	DB.Model(&Ability{}).Where(map[string]any{"group": group, "enabled": true}).Distinct("model").Pluck("model", &models)
 	return models
 }
 
@@ -407,4 +407,20 @@ func FixAbility() (int, int, error) {
 	}
 	InitChannelCache()
 	return successCount, failCount, nil
+}
+
+// GetEnabledModelsByGroups preserves database errors for permission decisions.
+func GetEnabledModelsByGroups(groups []string) (map[string][]string, error) {
+	var abilities []Ability
+	if err := DB.Where(map[string]any{"group": groups, "enabled": true}).Find(&abilities).Error; err != nil {
+		return nil, err
+	}
+	models := make(map[string][]string, len(groups))
+	for _, group := range groups {
+		models[group] = []string{}
+	}
+	for _, ability := range abilities {
+		models[ability.Group] = append(models[ability.Group], ability.Model)
+	}
+	return models, nil
 }

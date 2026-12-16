@@ -121,6 +121,7 @@ Authorization: Bearer sk-xxxxxxxx
 | `remain_amount_usd` | 新 Key 的初始额度，单位 USD              |
 | `expired_time`      | 新 Key 的初始有效期，Unix 秒；`-1` 表示永不过期 |
 | `group`             | 新 Key 的分组；仅支持 `sandbox` 和 `sandbox-China` |
+| `gift_group`        | 可选赠金分组；省略表示不绑定，不会发放赠金 |
 
 接口 `3` 的默认值：
 
@@ -129,10 +130,11 @@ Authorization: Bearer sk-xxxxxxxx
 | `remain_amount_usd` | `5.0` | 请求未传时，默认 5 美元 |
 | `expired_time`      | `-1`  | 请求未传时，默认永久有效  |
 | `group`             | `sandbox` | 请求未传或传空字符串时，默认 `sandbox` |
+| `gift_group`        | 空字符串 | 请求未传时不绑定赠金分组；显式空字符串也表示不绑定；不接受 `null` |
 
 金额单位约定：
 
-- 对外接口中所有额度相关字段统一使用 USD
+- 原有金额字段及新增带 `_usd` 后缀的字段使用 USD；新增 `gift_quota`、`gift_used_quota`、日志 `normal_quota` 复用 Token/计费定义，使用内部 quota 单位，不能当作美元
 - 系统内部仍使用 `quota` 存储和计算
 - 后端按运行时 `QuotaPerUnit` 配置进行换算
 - 换算公式：
@@ -288,6 +290,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 | ----------------- | ------ | --- | --------------------------- |
 | remain_amount_usd | number | 是   | 新额度，单位 USD，直接覆盖当前 Key 的剩余额度 |
 | expired_time      | int64  | 是   | 新过期时间，Unix 秒；`-1` 表示永不过期    |
+| gift_group        | string | 否   | 省略保留现有赠金分组；显式空字符串解除绑定（须先耗尽或由管理员移除剩余赠金）；拒绝 `null`、数字、布尔值、对象和数组 |
 
 ### 处理规则
 
@@ -296,6 +299,9 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 - 不修改 `group`
 - 不修改组织关联关系
 - 不处理同组织下的其他 Key
+- 旧版请求仍只需 `remain_amount_usd` 和 `expired_time`；新增字段不必传。正常额度仍按显式请求覆盖，传 `0` 表示正常额度归零；更新不回写赠金余额、赠金已用额度、正常已用额度或其他未修改配置
+- 使用行锁与赠金预扣/结算串行修改同一 Key；若校验期间分组被其他管理请求修改，整次更新失败，调用方应重新查询后重试
+- 当前赠金绑定也会重新校验，防止旧更新路径绕过等倍率与模型子集约束
 
 ### 建议校验规则
 
@@ -311,6 +317,9 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
   "data": {
     "token_id": 101,
     "status": 1,
+    "gift_group": "",
+    "gift_quota": 0,
+    "gift_used_quota": 0,
     "remain_amount_usd": 5.0,
     "expired_time": 1783267200,
     "auto_recovered": true
@@ -325,6 +334,9 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 - 当前 Key 不存在
 - `remain_amount_usd` 非法
 - `expired_time` 非法
+- 赠金分组不可用、无权使用、有效倍率不相同，或赠金模型不是正常模型的子集
+- 有剩余赠金时尝试解除绑定；分组发生并发修改
+- 请求传入 `gift_quota` 或 `gift_used_quota`（包括 `0`、`null`）返回 `403`；须使用管理员赠金调整入口
 - `sandbox` 用户被禁用
 
 ### 请求示例
@@ -381,6 +393,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 | remain_amount_usd | number | 否   | 新 Key 的初始额度，单位 USD；未传时默认 `5.0` |
 | expired_time      | int64  | 否   | 新 Key 的初始有效期，Unix 秒；未传时默认 `-1` |
 | group             | string | 否   | 新 Key 的分组；仅支持 `sandbox`、`sandbox-China`；未传或传空时默认 `sandbox` |
+| gift_group | string | 否 | 可选赠金分组；省略或空字符串不绑定，拒绝 `null` 和非字符串；倍率、权限、模型校验见下文 |
 
 说明：
 
@@ -657,7 +670,7 @@ curl "https://hk.apitoken.ai/api/sandbox/log/self?log_start_timestamp=1780675200
 
 ## 6. API Key 余额查询接口
 
-当前沙盒 Key 查询自己的剩余额度与累计已用额度，金额统一以 USD 返回。对应通用接口 `GET /api/usage/token/`，金额字段增加 `_usd` 后缀以明确单位。
+当前沙盒 Key 查询自己的正常剩余额度、正常累计已用额度及独立赠金余额；带 `_usd` 后缀的金额以 USD 返回。对应通用接口 `GET /api/usage/token/`，金额字段增加 `_usd` 后缀以明确单位。
 
 ### 请求
 
@@ -711,7 +724,12 @@ Authorization: Bearer sk-xxxxxxxx
 | name | string | Key 名称 |
 | total_granted_usd | number | 剩余额度加累计已用额度，单位 USD |
 | total_used_usd | number | 累计已用额度，单位 USD |
-| total_available_usd | number | 当前剩余额度，单位 USD |
+| total_available_usd | number | 当前正常剩余额度，单位 USD，不含赠金 |
+| gift_group | string | 赠金分组，空字符串表示未绑定 |
+| gift_quota | integer | 当前赠金余额，内部 quota 单位 |
+| gift_used_quota | integer | 赠金累计净使用量，内部 quota 单位，退款会减少 |
+| gift_available_usd | number | 当前赠金余额，单位 USD |
+| gift_used_usd | number | 赠金累计净使用量，单位 USD |
 | unlimited_quota | boolean | 是否为无限额度；沙盒创建的 Key 固定为 `false` |
 | model_limits | object | 模型限制映射，模型名为键，布尔值为值 |
 | model_limits_enabled | boolean | 是否启用模型限制 |
@@ -730,6 +748,83 @@ Authorization: Bearer sk-xxxxxxxx
 curl "https://hk.apitoken.ai/api/sandbox/usage/token/" \
   -H "Authorization: Bearer sk-xxxxxxxx"
 ```
+
+---
+
+## 赠金扩展与旧版本兼容
+
+这次扩展不新增沙盒路径，也不改变原有鉴权、状态码、字段类型、金额单位或正常额度含义。组织创建和删除 Key 的行为保持原样；创建、更新的成功 `data` 增加 `gift_group`、`gift_quota`、`gift_used_quota`，余额查询还增加 `gift_available_usd`、`gift_used_usd`。客户端应按字段名解析并容忍未知响应字段。
+
+- 创建仍可传 `{}` 或原有格式，默认正常额度 5 USD、永久有效、`sandbox` 分组；赠金默认为 0、不绑定赠金分组。旧字段的 `null` 行为保持原样：创建按未提供处理，更新的两个必填字段传 `null` 仍失败。
+- `gift_group` 为唯一新增可写字段，不是必填字段。省略时创建不绑定、更新保留原绑定；字符串会去除首尾空白，空字符串显式解除绑定；`null` 与非字符串为业务错误。更新仍需原有的 `remain_amount_usd`、`expired_time`，不能用仅含赠金字段的请求绕过旧校验。
+- 正常分组和赠金分组都必须是 `sandbox` 用户可用且已配置的分组，按该用户的有效分组倍率校验等倍率；赠金分组当前启用模型必须是正常分组启用模型的子集。错误配置整次拒绝，不部分修改额度。
+- 绑定赠金分组不会发放赠金。`gift_quota`、`gift_used_quota` 是只读字段；沙盒请求只要出现它们，含显式 `0`、负数、`null` 或错误类型，均返回 HTTP `403`，不能凭沙盒 Key 或平台 Secret 自行增发、清零或修改使用量。
+- 发放和移除继续调用已有 `POST /api/token/gift-adjust`，遵守 `UserAuth`、`AdminAuth`、Cookie 来源校验和关键操作限流。需要具备相应权限的管理身份，普通管理账号只能操作低于自己角色的用户；平台 Secret 与租户 Key 不能替代管理员凭据。请求 `token_id`、`delta`、`reason` 沿用既有定义，`delta` 是有符号整数 quota，不能为 0；余额不得为负或越过额度上限。操作有审计记录；不要在原因中填写 Key、Secret 等凭据。
+- 自助接口的对象仅由当前鉴权 Key 决定，仍要求沙盒组织关联和启用用户；请求体、路径以外的查询参数不能指定另一个用户或 Key。同组织下也不能用当前 Key 管理其他 Key。写操作仍要求 Key 和平台 Secret，查询只需当前 Key。只读接口允许已禁用、耗尽、过期 Key 查询，不会因此恢复调用能力。
+- 对赠金支持的模型，固定使用赠金分组的专属渠道；单次调用优先抵扣赠金，差额由原有正常资金来源和 Key 正常额度承担。赠金不会绕过 IP/模型限制或失效用户校验。只存在于正常组的模型走正常来源；正常额度无法支付时，保留错误 `赠金不允许使用该模型，请先充值`。
+- 余额中的 `total_granted_usd`、`total_used_usd`、`total_available_usd` 只描述正常额度，不能因扩展被解释为赠金合计；赠金需单独读取。赠金未绑定时，这些新增返回字段仍存在。
+- 日志的 `amount_usd` 和 `usage_summary.total_amount_usd` 保持原有总费用语义；新计费日志若有两部分记录，条目增量返回 `gift_quota`、`normal_quota` 及其 USD 投影 `gift_amount_usd`、`normal_amount_usd`。旧日志不补造赠金拆分，不返回任意 `other`、渠道或管理元数据。异步任务日志按现有结算记录返回，余额预扣与退款可能先于日志反映。
+
+除既有认证失败的 `401`、用户被禁用的 `403` 和新增只读赠金入参拒绝的 `403` 外，配置/输入错误继续采用 HTTP `200`、`success: false` 和 `message`。调用方应同时检查 HTTP 状态及 `success`，错误时不应假定额度已修改。
+
+旧创建请求（不需要任何新增字段）：
+
+```json
+{"remain_amount_usd": 5, "expired_time": -1, "group": "sandbox"}
+```
+
+旧更新请求（保留现有赠金分组、余额、已用额度）：
+
+```json
+{"remain_amount_usd": 3.25, "expired_time": -1}
+```
+
+带赠金绑定的创建请求（假设管理员已配置等倍率且模型满足子集的 `sandbox-gift`）：
+
+```bash
+curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
+  -H "Content-Type: application/json" -H "X-Sandbox-Secret: $SECRET" \
+  -d '{"remain_amount_usd":5,"expired_time":-1,"group":"sandbox","gift_group":"sandbox-gift"}'
+```
+
+更新赠金绑定（仍携带两个原有必填字段）：
+
+```json
+{"remain_amount_usd": 5, "expired_time": -1, "gift_group": "sandbox-gift"}
+```
+
+已有管理员发放入口的请求体（`delta` 单位为 quota；下例在默认换算比例下为 1 USD；认证使用已有管理接口机制）：
+
+```json
+{"token_id": 101, "delta": 500000, "reason": "Sandbox trial credit"}
+```
+
+余额示例（默认比例 500000；正常额度仍为 3.25 USD，独立赠金剩余 1.5 USD）：
+
+```json
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "object": "token_usage",
+    "name": "org-123456-20260608153045",
+    "total_granted_usd": 5,
+    "total_used_usd": 1.75,
+    "total_available_usd": 3.25,
+    "gift_group": "sandbox-gift",
+    "gift_quota": 750000,
+    "gift_used_quota": 250000,
+    "gift_available_usd": 1.5,
+    "gift_used_usd": 0.5,
+    "unlimited_quota": false,
+    "model_limits": {},
+    "model_limits_enabled": false,
+    "expires_at": 0
+  }
+}
+```
+
+本扩展的权限边界参考 OWASP ASVS v5.0.0 的 8.2.1（功能权限）、8.2.2（对象归属）、8.2.3（字段写权限）、8.3.1（服务端执行），及 [Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)。这些引用描述本接口的适用控制，不代表整个系统已经完成 ASVS 合规验证。
 
 ---
 

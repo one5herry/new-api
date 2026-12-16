@@ -1265,6 +1265,18 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         )}
 
+        {other?.gift_quota != null && (
+          <DetailSection label={t('Gift activity')}>
+            <DetailRow
+              label={t('Gift used')}
+              value={formatLogQuota(other.gift_quota)}
+            />
+            <DetailRow
+              label={t('Normal quota used')}
+              value={formatLogQuota(other.normal_quota || 0)}
+            />
+          </DetailSection>
+        )}
         {/* Subscription billing details */}
         {isSubscription && other && (
           <DetailSection label={t('Subscription Billing')}>

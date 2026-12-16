@@ -332,6 +332,9 @@ func AddToken(c *gin.Context) {
 		token.CrossGroupRetry = false
 		_ = token.SetAutoGroups(nil)
 	}
+	if !validateTokenGift(c, &token) {
+		return
+	}
 	key, err := common.GenerateKey()
 	if err != nil {
 		common.ApiErrorT(c, "Failed to generate token")
@@ -351,6 +354,7 @@ func AddToken(c *gin.Context) {
 		ModelLimits:        token.ModelLimits,
 		AllowIps:           token.AllowIps,
 		Group:              token.Group,
+		GiftGroup:          token.GiftGroup,
 		CrossGroupRetry:    token.CrossGroupRetry,
 		FixedResponse:      token.FixedResponse,
 		RecordLastRequest:  token.RecordLastRequest,
@@ -434,13 +438,17 @@ func UpdateToken(c *gin.Context) {
 		return
 	}
 	params["name"] = cleanToken.Name
+	if token.GiftQuota != 0 || token.GiftUsedQuota != 0 {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Use the administrator gift adjustment action to change gift credit"))
+		return
+	}
 	previous := *cleanToken
 	if token.Status == common.TokenStatusEnabled {
 		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
 			common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
 			return
 		}
-		if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
+		if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota && cleanToken.GiftQuota <= 0 {
 			common.ApiErrorT(c, "Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
 			return
 		}
@@ -457,6 +465,7 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.ModelLimits = token.ModelLimits
 		cleanToken.AllowIps = token.AllowIps
 		cleanToken.Group = token.Group
+		cleanToken.GiftGroup = token.GiftGroup
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.RecordLastRequest != nil {
 			cleanToken.RecordLastRequest = token.RecordLastRequest
@@ -471,6 +480,18 @@ func UpdateToken(c *gin.Context) {
 			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
 				return
 			}
+		}
+	}
+	if statusOnly == "" {
+		binding := *cleanToken
+		binding.GiftQuota = 0
+		binding.GiftUsedQuota = 0
+		if !validateTokenGift(c, &binding) {
+			return
+		}
+		if cleanToken.GiftGroup == "" && cleanToken.GiftQuota > 0 {
+			common.ApiErrorT(c, "Spend or remove gift credit before unbinding its group")
+			return
 		}
 	}
 	err = cleanToken.Update()
@@ -496,6 +517,7 @@ func UpdateToken(c *gin.Context) {
 			{"allow_ips", (previous.AllowIps == nil) != (cleanToken.AllowIps == nil) ||
 				(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
 			{"group", previous.Group != cleanToken.Group},
+			{"gift_group", previous.GiftGroup != cleanToken.GiftGroup},
 			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
 		} {

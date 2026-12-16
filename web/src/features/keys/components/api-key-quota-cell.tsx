@@ -72,7 +72,17 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
     ? `${t('Unlimited')}; ${usageDescription}`
     : `${remainingDescription}; ${usageDescription}`
 
-  const details = []
+  const details = [
+    {
+      label: t('Gift balance'),
+      value: formatQuotaWithCurrency(props.apiKey.gift_quota),
+    },
+    {
+      label: t('Gift used'),
+      value: formatQuotaWithCurrency(props.apiKey.gift_used_quota),
+    },
+    { label: t('Gift group'), value: props.apiKey.gift_group || t('None') },
+  ]
   if (!props.apiKey.unlimited_quota) {
     details.push({ label: t('Remaining'), value: formattedRemaining })
   }
@@ -131,6 +141,12 @@ export function ApiKeyQuotaCell(props: ApiKeyQuotaCellProps) {
             : 'grid-cols-2'
         )}
       >
+        {props.apiKey.gift_quota > 0 && (
+          <span className='col-span-2 text-xs text-emerald-600'>
+            {t('Gift balance')}:{' '}
+            {formatQuotaWithCurrency(props.apiKey.gift_quota)}
+          </span>
+        )}
         {props.variant === 'card' && (
           <span className='text-muted-foreground'>
             {t('Remaining')}

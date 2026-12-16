@@ -31,14 +31,41 @@ type sandboxOrganizationCreateRequest struct {
 }
 
 type sandboxTokenCreateRequest struct {
+	sandboxGiftRequest
 	RemainAmountUSD *float64 `json:"remain_amount_usd"`
 	ExpiredTime     *int64   `json:"expired_time"`
 	Group           *string  `json:"group"`
 }
 
 type sandboxTokenUpdateRequest struct {
+	sandboxGiftRequest
 	RemainAmountUSD *float64 `json:"remain_amount_usd"`
 	ExpiredTime     *int64   `json:"expired_time"`
+}
+
+// Raw messages distinguish omission from null and explicit zero. Gift balances
+// are managed only by the existing administrator adjustment endpoint.
+type sandboxGiftRequest struct {
+	GiftGroup     common.RawMessage `json:"gift_group"`
+	GiftQuota     common.RawMessage `json:"gift_quota"`
+	GiftUsedQuota common.RawMessage `json:"gift_used_quota"`
+}
+
+func (req sandboxGiftRequest) binding(c *gin.Context) (*string, bool) {
+	if len(req.GiftQuota) != 0 || len(req.GiftUsedQuota) != 0 {
+		common.ApiErrorStatus(c, http.StatusForbidden, errors.New("Use the administrator gift adjustment action to change gift credit"))
+		return nil, false
+	}
+	if len(req.GiftGroup) == 0 {
+		return nil, true
+	}
+	var group *string
+	if err := common.Unmarshal(req.GiftGroup, &group); err != nil || group == nil {
+		common.ApiErrorMsg(c, "gift_group must be a string; omit it to preserve the existing binding")
+		return nil, false
+	}
+	*group = strings.TrimSpace(*group)
+	return group, true
 }
 
 func bindSandboxJSON(c *gin.Context, target any) error {
@@ -150,7 +177,7 @@ func getCurrentSandboxToken(c *gin.Context) (*model.Token, error) {
 	if !isSandboxToken {
 		return nil, errors.New("当前 key 不是沙盒 key")
 	}
-	token, err := model.GetTokenById(tokenID)
+	token, err := model.GetTokenByIds(tokenID, c.GetInt("id"))
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +185,7 @@ func getCurrentSandboxToken(c *gin.Context) (*model.Token, error) {
 }
 
 func buildSandboxLogResponse(log *model.Log) gin.H {
-	return gin.H{
+	response := gin.H{
 		"request_id":            log.RequestId,
 		"created_at":            time.Unix(log.CreatedAt, 0).In(time.Local).Format("2006-01-02 15:04:05"),
 		"username":              log.Username,
@@ -175,6 +202,18 @@ func buildSandboxLogResponse(log *model.Log) gin.H {
 		"group":                 log.Group,
 		"content":               log.Content,
 	}
+	// Only expose the two public billing shares, never arbitrary log metadata.
+	var shares struct {
+		GiftQuota   *int `json:"gift_quota"`
+		NormalQuota *int `json:"normal_quota"`
+	}
+	if common.UnmarshalJsonStr(log.Other, &shares) == nil && shares.GiftQuota != nil && shares.NormalQuota != nil {
+		response["gift_quota"] = *shares.GiftQuota
+		response["normal_quota"] = *shares.NormalQuota
+		response["gift_amount_usd"] = common.QuotaToUSD(int64(*shares.GiftQuota))
+		response["normal_amount_usd"] = common.QuotaToUSD(int64(*shares.NormalQuota))
+	}
+	return response
 }
 
 func CreateSandboxOrganization(c *gin.Context) {
@@ -212,6 +251,10 @@ func CreateSandboxToken(c *gin.Context) {
 	req := sandboxTokenCreateRequest{}
 	if err := bindSandboxJSON(c, &req); err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	giftGroup, ok := req.binding(c)
+	if !ok {
 		return
 	}
 
@@ -296,6 +339,13 @@ func CreateSandboxToken(c *gin.Context) {
 		Group:              tokenGroup,
 		CrossGroupRetry:    false,
 	}
+	if giftGroup != nil {
+		token.GiftGroup = *giftGroup
+	}
+	if err := service.ValidateTokenGiftBinding(sandboxUser.Group, &token); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	relation := model.SandboxOrgToken{
 		SandboxOrganizationId: organization.Id,
 	}
@@ -330,6 +380,9 @@ func CreateSandboxToken(c *gin.Context) {
 		"name":                    token.Name,
 		"key":                     "sk-" + token.Key,
 		"group":                   token.Group,
+		"gift_group":              token.GiftGroup,
+		"gift_quota":              token.GiftQuota,
+		"gift_used_quota":         token.GiftUsedQuota,
 		"remain_amount_usd":       common.QuotaToUSD(int64(token.RemainQuota)),
 		"expired_time":            token.ExpiredTime,
 		"created_time":            token.CreatedTime,
@@ -340,6 +393,10 @@ func UpdateSandboxTokenSelf(c *gin.Context) {
 	req := sandboxTokenUpdateRequest{}
 	if err := bindSandboxJSON(c, &req); err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	giftGroup, ok := req.binding(c)
+	if !ok {
 		return
 	}
 	if req.RemainAmountUSD == nil || req.ExpiredTime == nil {
@@ -360,17 +417,29 @@ func UpdateSandboxTokenSelf(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	token.Status = common.TokenStatusEnabled
-	token.RemainQuota = common.USDToQuota(*req.RemainAmountUSD)
-	token.ExpiredTime = *req.ExpiredTime
-	token.UnlimitedQuota = false
-	if err := token.Update(); err != nil {
+	user, err := model.GetUserById(token.UserId, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	binding := *token
+	if giftGroup != nil {
+		binding.GiftGroup = *giftGroup
+	}
+	if err := service.ValidateTokenGiftBinding(user.Group, &binding); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := token.UpdateSandboxQuota(common.USDToQuota(*req.RemainAmountUSD), *req.ExpiredTime, giftGroup); err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	common.ApiSuccess(c, gin.H{
 		"token_id":          token.Id,
+		"gift_group":        token.GiftGroup,
+		"gift_quota":        token.GiftQuota,
+		"gift_used_quota":   token.GiftUsedQuota,
 		"status":            token.Status,
 		"remain_amount_usd": common.QuotaToUSD(int64(token.RemainQuota)),
 		"expired_time":      token.ExpiredTime,
@@ -393,6 +462,11 @@ func GetSandboxTokenUsage(c *gin.Context) {
 	usedUSD := common.QuotaToUSD(int64(token.UsedQuota))
 	common.ApiSuccess(c, gin.H{
 		"object":               "token_usage",
+		"gift_group":           token.GiftGroup,
+		"gift_quota":           token.GiftQuota,
+		"gift_used_quota":      token.GiftUsedQuota,
+		"gift_available_usd":   common.QuotaToUSD(int64(token.GiftQuota)),
+		"gift_used_usd":        common.QuotaToUSD(int64(token.GiftUsedQuota)),
 		"name":                 token.Name,
 		"total_granted_usd":    availableUSD + usedUSD,
 		"total_used_usd":       usedUSD,

@@ -368,6 +368,8 @@ func TestSandboxTokenUsage(t *testing.T) {
 				expiresAt = 0
 			}
 			assert.Equal(t, map[string]any{
+				"gift_group": "", "gift_quota": float64(0), "gift_used_quota": float64(0),
+				"gift_available_usd": float64(0), "gift_used_usd": float64(0),
 				"object": "token_usage", "name": tokenData.Name,
 				"total_granted_usd": tc.availableUSD + tc.usedUSD,
 				"total_used_usd":    tc.usedUSD, "total_available_usd": tc.availableUSD,
@@ -628,4 +630,160 @@ func TestSandboxTokenSelfWriteRequiresSecret(t *testing.T) {
 		recorder := performSandboxRequest(t, router, http.MethodGet, target, nil, keyOnly)
 		assert.Equal(t, http.StatusOK, recorder.Code, target)
 	}
+}
+
+func TestSandboxGiftCompatibilityAndPermissions(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	user := seedSandboxUser(t)
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"sandbox":1,"sandbox-China":1,"gift":1,"wrong-ratio":2}`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"","sandbox":"","sandbox-China":"","gift":"","wrong-ratio":""}`))
+	for _, ability := range []model.Ability{
+		{Group: "sandbox", Model: "allowed", ChannelId: 991, Enabled: true},
+		{Group: "sandbox", Model: "normal-only", ChannelId: 991, Enabled: true},
+		{Group: "gift", Model: "allowed", ChannelId: 992, Enabled: true},
+	} {
+		require.NoError(t, model.DB.Create(&ability).Error)
+	}
+	createSandboxOrganizationForTest(t, router, "org-gift")
+	data := createSandboxTokenForTest(t, router, "org-gift", gin.H{"gift_group": "gift"})
+	assert.Equal(t, 5.0, data.RemainAmountUSD)
+	token, err := model.GetTokenById(data.TokenID)
+	require.NoError(t, err)
+	assert.Equal(t, "gift", token.GiftGroup)
+	assert.Zero(t, token.GiftQuota)
+	// Grant through the existing privileged business operation, never the
+	// sandbox secret or the tenant's key. Use a real actor with the proper role.
+	admin := model.User{Username: "gift-admin", AffCode: "gift-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&admin).Error)
+	require.NoError(t, model.AdjustTokenGiftQuota(token.Id, admin.Id, admin.Role, common.USDToQuota(2), "sandbox test grant"))
+	charge, err := model.ReserveTokenGift("sandbox-compat-charge", token.Id, common.USDToQuota(0.5))
+	require.NoError(t, err)
+	require.NoError(t, model.CloseTokenGift(charge.ID, 0, false))
+	headers := map[string]string{"Authorization": "Bearer " + data.Key, "X-Sandbox-Secret": common.SandboxSecret}
+	// The exact legacy update shape must preserve the new balances and binding.
+	body := gin.H{"remain_amount_usd": 0, "expired_time": -1}
+	updated := performSandboxRequest(t, router, http.MethodPut, "/api/sandbox/token/self", body, headers)
+	require.Equal(t, http.StatusOK, updated.Code)
+	require.True(t, decodeSandboxResponse(t, updated).Success, updated.Body.String())
+	token, err = model.GetTokenById(data.TokenID)
+	require.NoError(t, err)
+	assert.Equal(t, "sandbox", token.Group)
+	assert.Equal(t, "gift", token.GiftGroup)
+	assert.Zero(t, token.RemainQuota)
+	assert.Equal(t, common.USDToQuota(1.5), token.GiftQuota)
+	assert.Equal(t, common.USDToQuota(0.5), token.GiftUsedQuota)
+	usage := performSandboxRequest(t, router, http.MethodGet, "/api/sandbox/usage/token/?token_id=999", nil, headers)
+	require.True(t, decodeSandboxResponse(t, usage).Success)
+	var balances map[string]any
+	require.NoError(t, common.Unmarshal(decodeSandboxResponse(t, usage).Data, &balances))
+	assert.Equal(t, float64(0), balances["total_available_usd"], "legacy amount still describes the normal cap")
+	assert.Equal(t, 1.5, balances["gift_available_usd"])
+	assert.Equal(t, 0.5, balances["gift_used_usd"])
+	assert.Equal(t, "gift", balances["gift_group"])
+	log := model.Log{UserId: user.Id, TokenId: token.Id, Type: model.LogTypeConsume, CreatedAt: common.GetTimestamp(),
+		Quota: common.USDToQuota(0.75), Other: `{"gift_quota":250000,"normal_quota":125000,"admin_info":{"channel_id":992},"private_key":"never-return"}`}
+	require.NoError(t, model.LOG_DB.Create(&log).Error)
+	logs := performSandboxRequest(t, router, http.MethodGet, "/api/sandbox/log/self", nil, headers)
+	require.True(t, decodeSandboxResponse(t, logs).Success)
+	var logData struct {
+		Items []map[string]any `json:"items"`
+	}
+	require.NoError(t, common.Unmarshal(decodeSandboxResponse(t, logs).Data, &logData))
+	require.Len(t, logData.Items, 1)
+	assert.Equal(t, 0.75, logData.Items[0]["amount_usd"])
+	assert.Equal(t, 0.5, logData.Items[0]["gift_amount_usd"])
+	assert.Equal(t, 0.25, logData.Items[0]["normal_amount_usd"])
+	assert.NotContains(t, logs.Body.String(), "channel_id")
+	assert.NotContains(t, logs.Body.String(), "private_key")
+
+	for _, tc := range []struct {
+		name   string
+		field  string
+		value  any
+		status int
+	}{
+		{"null binding", "gift_group", nil, http.StatusOK},
+		{"numeric binding", "gift_group", 0, http.StatusOK},
+		{"unauthorized group", "gift_group", "private", http.StatusOK},
+		{"unequal multiplier", "gift_group", "wrong-ratio", http.StatusOK},
+		{"unbind funded gift", "gift_group", "", http.StatusOK},
+		{"self grant", "gift_quota", 1, http.StatusForbidden},
+		{"explicit zero cannot clear", "gift_quota", 0, http.StatusForbidden},
+		{"null balance", "gift_quota", nil, http.StatusForbidden},
+		{"rewrite usage", "gift_used_quota", 0, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := gin.H{"remain_amount_usd": 9, "expired_time": -1, tc.field: tc.value}
+			response := performSandboxRequest(t, router, http.MethodPut, "/api/sandbox/token/self", request, headers)
+			assert.Equal(t, tc.status, response.Code)
+			assert.False(t, decodeSandboxResponse(t, response).Success)
+			after, err := model.GetTokenById(data.TokenID)
+			require.NoError(t, err)
+			assert.Equal(t, token, after, "invalid new fields must not partially apply the legacy update")
+		})
+	}
+	// Model subset validation applies to creation and to the legacy write path.
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "gift", Model: "gift-only", ChannelId: 992, Enabled: true}).Error)
+	for _, request := range []struct {
+		method, path string
+		body         gin.H
+	}{
+		{http.MethodPost, "/api/sandbox/organizations/org-gift/tokens", gin.H{"gift_group": "gift"}},
+		{http.MethodPut, "/api/sandbox/token/self", body},
+	} {
+		response := performSandboxRequest(t, router, request.method, request.path, request.body, headers)
+		assert.False(t, decodeSandboxResponse(t, response).Success)
+		assert.Contains(t, decodeSandboxResponse(t, response).Message, "subset")
+	}
+	require.NoError(t, model.DB.Where("model = ?", "gift-only").Delete(&model.Ability{}).Error)
+	for _, field := range []string{"gift_quota", "gift_used_quota"} {
+		response := performSandboxRequest(t, router, http.MethodPost, "/api/sandbox/organizations/org-gift/tokens", gin.H{field: 0}, headers)
+		assert.Equal(t, http.StatusForbidden, response.Code)
+	}
+	keyOnly := map[string]string{"Authorization": "Bearer " + data.Key}
+	response := performSandboxRequest(t, router, http.MethodPut, "/api/sandbox/token/self", gin.H{"gift_group": "gift", "remain_amount_usd": 2, "expired_time": -1}, keyOnly)
+	assert.Equal(t, http.StatusUnauthorized, response.Code)
+
+	// Body/query IDs cannot redirect a self update to another tenant's key.
+	createSandboxOrganizationForTest(t, router, "org-other-tenant")
+	other := createSandboxTokenForTest(t, router, "org-other-tenant", gin.H{})
+	body["token_id"] = other.TokenID
+	body["user_id"] = admin.Id
+	response = performSandboxRequest(t, router, http.MethodPut, fmt.Sprintf("/api/sandbox/token/self?token_id=%d", other.TokenID), body, headers)
+	require.True(t, decodeSandboxResponse(t, response).Success)
+	untouched, err := model.GetTokenById(other.TokenID)
+	require.NoError(t, err)
+	assert.Equal(t, common.USDToQuota(5), untouched.RemainQuota)
+	assert.Equal(t, user.Id, untouched.UserId)
+
+	// An update based on a stale snapshot cannot overwrite a concurrent gift
+	// reservation; the persisted shares also survive its later async refund.
+	stale, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	reserved, err := model.ReserveTokenGift("sandbox-concurrent-charge", token.Id, common.USDToQuota(1))
+	require.NoError(t, err)
+	require.NoError(t, stale.UpdateSandboxQuota(0, -1, nil))
+	assert.Equal(t, common.USDToQuota(0.5), stale.GiftQuota)
+	require.NoError(t, model.CloseTokenGift(reserved.ID, 0, true))
+	after, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.USDToQuota(1.5), after.GiftQuota)
+	assert.Equal(t, common.USDToQuota(0.5), after.GiftUsedQuota)
+	// A concurrent group edit cannot be lost through a stale sandbox write.
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("group", "sandbox-China").Error)
+	assert.ErrorContains(t, stale.UpdateSandboxQuota(common.USDToQuota(9), -1, nil), "changed concurrently")
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Update("group", "sandbox").Error)
+
+	// Explicit empty binding only clears a zero balance, and zero normal cap
+	// remains an explicit value rather than becoming the creation default.
+	require.NoError(t, model.AdjustTokenGiftQuota(token.Id, admin.Id, admin.Role, -after.GiftQuota, "remove before unbinding"))
+	body["gift_group"] = ""
+	response = performSandboxRequest(t, router, http.MethodPut, "/api/sandbox/token/self", body, headers)
+	require.True(t, decodeSandboxResponse(t, response).Success, response.Body.String())
+	after, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	assert.Empty(t, after.GiftGroup)
+	assert.Zero(t, after.RemainQuota)
+	assert.Equal(t, common.USDToQuota(0.5), after.GiftUsedQuota)
 }

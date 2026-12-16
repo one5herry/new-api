@@ -244,6 +244,8 @@ export interface LogOtherData {
   image_generation_call_count?: number
   is_system_prompt_overwritten?: boolean
   po?: string[]
+  gift_quota?: number
+  normal_quota?: number
   billing_source?: string
   group?: string
   stream_status?: {

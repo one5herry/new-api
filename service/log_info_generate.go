@@ -186,6 +186,10 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 	if relayInfo == nil || other == nil {
 		return
 	}
+	if relayInfo.GiftQuota > 0 || relayInfo.GiftChargeID != "" {
+		other.SetPublic("gift_quota", relayInfo.GiftQuota)
+		other.SetPublic("normal_quota", relayInfo.NormalQuota)
+	}
 	// billing_source: "wallet" or "subscription"
 	if relayInfo.BillingSource != "" {
 		other.SetPublic("billing_source", relayInfo.BillingSource)

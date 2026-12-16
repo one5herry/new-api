@@ -66,8 +66,8 @@ import { RelatedPolicyLink } from '@/features/system-settings/request-policies/r
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
-import { ROLE } from '@/lib/roles'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
 import {
   requireServerSuccess,
   translateServerText,
@@ -80,6 +80,7 @@ import {
   updateApiKey,
   getApiKey,
   getTokenAutoGroups,
+  getTokenGiftConfig,
 } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
@@ -95,8 +96,9 @@ import {
   type ApiKeyGroupOption,
 } from './api-key-group-combobox'
 import { useApiKeys } from './api-keys-provider'
-import { TokenLastRequestPanel } from './token-last-request-panel'
 import { AutoGroupOrderEditor } from './auto-group-order-editor'
+import { TokenGiftHistory } from './token-gift-history'
+import { TokenLastRequestPanel } from './token-last-request-panel'
 
 type ApiKeyMutateDrawerProps = {
   open: boolean
@@ -167,6 +169,12 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
+  const { data: giftConfig } = useQuery({
+    queryKey: ['token-gift-config'],
+    queryFn: async () => requireServerSuccess(await getTokenGiftConfig()),
+    enabled: open,
+    staleTime: 0,
+  })
   const models = modelsData?.data || []
   const groups = useMemo<ApiKeyGroupOption[]>(
     () =>
@@ -291,6 +299,40 @@ export function ApiKeysMutateDrawer({
   }, [groups, form, selectedGroup])
 
   const onSubmit = async (data: ApiKeyFormValues) => {
+    if (data.gift_group) {
+      const config = giftConfig?.data
+      const gift = config?.groups[data.gift_group]
+      let normalGroups = [data.group || config?.user_group || '']
+      if (data.group === 'auto') {
+        normalGroups =
+          data.auto_groups_mode === 'custom'
+            ? data.auto_groups
+            : globalAutoGroups
+      }
+      if (
+        !gift ||
+        !normalGroups.length ||
+        normalGroups.some((name) => config?.groups[name]?.ratio !== gift.ratio)
+      ) {
+        form.setError('gift_group', {
+          message: t(
+            'Gift group and normal group must have the same effective multiplier'
+          ),
+        })
+        return
+      }
+      const normalModels = new Set(
+        normalGroups.flatMap((name) => config?.groups[name]?.models || [])
+      )
+      if (gift.models.some((name) => !normalModels.has(name))) {
+        form.setError('gift_group', {
+          message: t(
+            'Gift group models must be a subset of normal group models'
+          ),
+        })
+        return
+      }
+    }
     setIsSubmitting(true)
     try {
       const basePayload = transformFormDataToPayload(data)
@@ -460,6 +502,35 @@ export function ApiKeysMutateDrawer({
                 )}
               />
 
+              <FormField
+                control={form.control}
+                name='gift_group'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Gift group')}</FormLabel>
+                    <FormControl>
+                      <ApiKeyGroupCombobox
+                        options={[
+                          { value: '', label: t('None') },
+                          ...groups.filter((group) => group.value !== 'auto'),
+                        ]}
+                        value={field.value}
+                        onValueChange={field.onChange}
+                        placeholder={t('Select a group')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Gift group must use the same effective multiplier and a subset of normal group models. Credit is issued by administrators.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              {isUpdate && currentRow && (
+                <TokenGiftHistory tokenId={currentRow.id} />
+              )}
               {selectedGroup === 'auto' && (
                 <FormField
                   control={form.control}

@@ -92,3 +92,46 @@ func IsSandboxToken(tokenID int) (bool, error) {
 	}
 	return false, err
 }
+
+// UpdateSandboxQuota replaces the explicitly requested normal cap, while gift
+// reservations and administrator adjustments remain the authority for gift money.
+// Lock the same token row as gift billing, and never write a loaded balance back.
+func (token *Token) UpdateSandboxQuota(quota int, expiredTime int64, giftGroup *string) error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
+	}
+	var current Token
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", token.Id, token.UserId).First(&current).Error; err != nil {
+			return err
+		}
+		// The controller validated this binding. A concurrent group edit must be
+		// revalidated in a new request, rather than silently overwriting it.
+		if current.Group != token.Group || current.GiftGroup != token.GiftGroup || current.AutoGroups != token.AutoGroups {
+			return errors.New("Token group changed concurrently; retry the update")
+		}
+		changes := map[string]any{
+			"remain_quota": quota, "expired_time": expiredTime,
+			"status": common.TokenStatusEnabled, "unlimited_quota": false,
+		}
+		if giftGroup != nil {
+			if *giftGroup == "" && current.GiftQuota > 0 {
+				return errors.New("Spend or remove gift credit before unbinding its group")
+			}
+			changes["gift_group"] = *giftGroup
+			current.GiftGroup = *giftGroup
+		}
+		if err := tx.Model(&current).Updates(changes).Error; err != nil {
+			return err
+		}
+		current.RemainQuota = quota
+		current.ExpiredTime = expiredTime
+		current.Status = common.TokenStatusEnabled
+		current.UnlimitedQuota = false
+		return nil
+	})
+	if err == nil {
+		*token = current
+	}
+	return err
+}

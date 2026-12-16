@@ -13,6 +13,9 @@ import (
 )
 
 type Token struct {
+	GiftGroup          string                     `json:"gift_group" gorm:"type:varchar(64)"`
+	GiftQuota          int                        `json:"gift_quota" gorm:"default:0"`
+	GiftUsedQuota      int                        `json:"gift_used_quota" gorm:"default:0"`
 	RecordLastRequest  *bool                      `json:"record_last_request,omitempty"`
 	FixedResponse      *types.FixedResponseConfig `json:"fixed_response,omitempty" gorm:"serializer:json;type:text"`
 	Id                 int                        `json:"id"`
@@ -226,9 +229,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 	}
 	token, err = GetTokenByKey(key, false)
 	if err == nil {
-		if token.Status == common.TokenStatusExhausted ||
-			token.Status == common.TokenStatusExpired ||
-			token.Status != common.TokenStatusEnabled {
+		if token.Status != common.TokenStatusEnabled && !(token.Status == common.TokenStatusExhausted && token.GiftGroup != "" && token.GiftQuota > 0) {
 			return token, ErrTokenInvalid
 		}
 		if token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp() {
@@ -241,7 +242,7 @@ func ValidateUserToken(key string) (token *Token, err error) {
 			}
 			return token, ErrTokenInvalid
 		}
-		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
+		if !token.UnlimitedQuota && token.RemainQuota <= 0 && (token.GiftGroup == "" || token.GiftQuota <= 0) {
 			if !common.RedisEnabled {
 				token.Status = common.TokenStatusExhausted
 				err := token.SelectUpdate()
@@ -290,7 +291,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Don't return error - fall through to DB
 	}
 	token = &Token{}
-	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
+	if err = DB.Where(map[string]any{"key": key}).First(token).Error; err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
@@ -316,7 +317,7 @@ func (token *Token) Update() (err error) {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups", "fixed_response", "record_last_request").Updates(token).Error
+		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups", "gift_group", "fixed_response", "record_last_request").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {

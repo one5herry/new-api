@@ -343,6 +343,8 @@ func migrateDB() error {
 		&Channel{},
 		&ChannelModelSpend{},
 		&Token{},
+		&TokenGiftCharge{},
+		&TokenGiftEntry{},
 		&TokenLastRequest{},
 		&User{},
 		&UserSession{},

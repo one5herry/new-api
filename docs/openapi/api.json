@@ -56,6 +56,9 @@
     },
     {
       "name": "系统设置"
+    },
+    {
+      "name": "沙盒"
     }
   ],
   "paths": {
@@ -5229,6 +5232,400 @@
           }
         ]
       }
+    },
+    "/api/sandbox/organizations": {
+      "post": {
+        "summary": "创建或获取沙盒组织",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "只创建组织，不创建 Key；存在时幂等返回。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxSecret": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxOrganization"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxOrganizationCreate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sandbox/organizations/{organization_id}/tokens": {
+      "post": {
+        "summary": "为沙盒组织创建 API Key",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "新 Key 绑定 sandbox 用户。旧请求 {} 默认正常 5 USD、永久有效、sandbox 组、不绑定赠金且赠金余额为 0。正常旧字段 null 沿用省略语义。绑定赠金不会发放；赠金发放复用 POST /api/token/gift-adjust 的管理权限。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxSecret": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxTokenCreated"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxTokenCreate"
+              },
+              "examples": {
+                "legacy": {
+                  "value": {
+                    "remain_amount_usd": 5,
+                    "expired_time": -1,
+                    "group": "sandbox"
+                  }
+                },
+                "gift": {
+                  "value": {
+                    "remain_amount_usd": 5,
+                    "expired_time": -1,
+                    "group": "sandbox",
+                    "gift_group": "sandbox-gift"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "organization_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/sandbox/token/self": {
+      "put": {
+        "summary": "修改当前沙盒 API Key",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "两个原有字段仍必填，null 仍失败；gift_group 可省略，保留绑定及赠金余额和已用额度。正常额度为显式绝对覆盖；成功恢复 enabled。行锁下只回写明确字段；校验期间分组并发变化则整次拒绝并要求重试。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxSecret": [],
+            "SandboxKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxTokenUpdated"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxTokenUpdate"
+              },
+              "examples": {
+                "legacy": {
+                  "value": {
+                    "remain_amount_usd": 3.25,
+                    "expired_time": -1
+                  }
+                },
+                "gift": {
+                  "value": {
+                    "remain_amount_usd": 3.25,
+                    "expired_time": -1,
+                    "gift_group": "sandbox-gift"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "删除当前沙盒 API Key",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "不删除组织与关联历史，不操作其他 Key。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxSecret": [],
+            "SandboxKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxDeleted"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        }
+      }
+    },
+    "/api/sandbox/usage/token/": {
+      "get": {
+        "summary": "查询当前沙盒 Key 余额",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "原有 total_*_usd 保持正常额度含义；赠金单列，native quota / 运行时 QuotaPerUnit = USD，默认 500000 quota/USD。过期、耗尽、禁用 Key 可读，删除 Key 或禁用用户不可读；不恢复状态；响应禁止缓存。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxTokenUsage"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        }
+      }
+    },
+    "/api/sandbox/log/self": {
+      "get": {
+        "summary": "查询当前沙盒 Key 使用日志",
+        "tags": [
+          "沙盒"
+        ],
+        "description": "只返回当前 Key 消费日志；总费用与汇总保持原有口径。新记录可含赠金/正常拆分；旧日志不补造拆分。禁止返回其他 Key 或管理元数据。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "security": [
+          {
+            "SandboxKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxLogs"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "既有凭据缺失或无效。"
+          },
+          "403": {
+            "description": "用户禁用或试图写只读赠金余额字段；不会部分修改数据。"
+          }
+        },
+        "parameters": [
+          {
+            "name": "log_start_timestamp",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Unix 秒；summary 起止须成对；起点不能晚于终点。"
+          },
+          {
+            "name": "log_end_timestamp",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Unix 秒；summary 起止须成对；起点不能晚于终点。"
+          },
+          {
+            "name": "summary_start_timestamp",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Unix 秒；summary 起止须成对；起点不能晚于终点。"
+          },
+          {
+            "name": "summary_end_timestamp",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Unix 秒；summary 起止须成对；起点不能晚于终点。"
+          },
+          {
+            "name": "p",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "沿用既有分页规则。"
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "沿用既有分页规则。"
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -5431,6 +5828,430 @@
           },
           "redeemed_time": {
             "type": "integer"
+          }
+        }
+      },
+      "SandboxEnvelope": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "success",
+          "message"
+        ]
+      },
+      "SandboxGiftBalance": {
+        "type": "object",
+        "properties": {
+          "gift_group": {
+            "type": "string",
+            "description": "赠金分组；创建省略或空字符串表示不绑定；更新省略保留，空字符串显式解绑且需剩余赠金为零。禁止 null 和非字符串，须满足用户分组权限、等有效倍率和启用模型子集约束。"
+          },
+          "gift_quota": {
+            "type": "integer",
+            "format": "int64",
+            "readOnly": true,
+            "description": "独立赠金余额，内部 quota 单位；请求出现该字段（包括 0/null）返回 403，只能使用管理员 gift-adjust。"
+          },
+          "gift_used_quota": {
+            "type": "integer",
+            "format": "int64",
+            "readOnly": true,
+            "description": "独立赠金净使用量，内部 quota 单位；请求出现该字段（包括 0/null）返回 403。"
+          }
+        }
+      },
+      "SandboxTokenCreate": {
+        "type": "object",
+        "properties": {
+          "remain_amount_usd": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "description": "正常剩余额度，USD；显式 0 表示正常额度为零，不含赠金。 创建省略或 null 默认为 5 USD。",
+            "default": 5,
+            "nullable": true
+          },
+          "expired_time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 秒，-1 表示永久有效；其他值须晚于当前时间。 创建省略或 null 默认为 -1。",
+            "default": -1,
+            "nullable": true
+          },
+          "group": {
+            "type": "string",
+            "enum": [
+              "sandbox",
+              "sandbox-China",
+              "",
+              null
+            ],
+            "default": "sandbox",
+            "description": "省略、null 或空字符串使用 sandbox。",
+            "nullable": true
+          },
+          "gift_group": {
+            "type": "string",
+            "description": "赠金分组；创建省略或空字符串表示不绑定；更新省略保留，空字符串显式解绑且需剩余赠金为零。禁止 null 和非字符串，须满足用户分组权限、等有效倍率和启用模型子集约束。"
+          }
+        }
+      },
+      "SandboxTokenUpdate": {
+        "type": "object",
+        "properties": {
+          "remain_amount_usd": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "description": "正常剩余额度，USD；显式 0 表示正常额度为零，不含赠金。"
+          },
+          "expired_time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 秒，-1 表示永久有效；其他值须晚于当前时间。"
+          },
+          "gift_group": {
+            "type": "string",
+            "description": "赠金分组；创建省略或空字符串表示不绑定；更新省略保留，空字符串显式解绑且需剩余赠金为零。禁止 null 和非字符串，须满足用户分组权限、等有效倍率和启用模型子集约束。"
+          }
+        },
+        "required": [
+          "remain_amount_usd",
+          "expired_time"
+        ]
+      },
+      "SandboxOrganization": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "created_time": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updated_time": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "SandboxTokenCreated": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SandboxGiftBalance"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "remain_amount_usd": {
+                "type": "number",
+                "format": "double",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "正常剩余额度，USD；显式 0 表示正常额度为零，不含赠金。"
+              },
+              "expired_time": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix 秒，-1 表示永久有效；其他值须晚于当前时间。"
+              },
+              "organization_id": {
+                "type": "string"
+              },
+              "sandbox_organization_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "relation_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "token_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "name": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string",
+                "description": "完整 sk- Key，仅创建返回；不可写入审计日志。"
+              },
+              "group": {
+                "type": "string"
+              },
+              "created_time": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          }
+        ]
+      },
+      "SandboxTokenUpdated": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SandboxGiftBalance"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "remain_amount_usd": {
+                "type": "number",
+                "format": "double",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "正常剩余额度，USD；显式 0 表示正常额度为零，不含赠金。"
+              },
+              "expired_time": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix 秒，-1 表示永久有效；其他值须晚于当前时间。"
+              },
+              "token_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "auto_recovered": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      },
+      "SandboxTokenUsage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SandboxGiftBalance"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "object": {
+                "type": "string",
+                "enum": [
+                  "token_usage"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "total_granted_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "正常剩余加正常已用，USD；不含赠金，不代表历史累计充值。"
+              },
+              "total_used_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "正常累计净使用量，USD。"
+              },
+              "total_available_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "当前正常剩余额度，USD，不含赠金。"
+              },
+              "gift_available_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "当前赠金余额，USD，按运行时 QuotaPerUnit 换算。"
+              },
+              "gift_used_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "赠金累计净使用量，USD。"
+              },
+              "unlimited_quota": {
+                "type": "boolean"
+              },
+              "model_limits": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "boolean"
+                }
+              },
+              "model_limits_enabled": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix 秒，0 表示永久有效。"
+              }
+            }
+          }
+        ]
+      },
+      "SandboxLog": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "description": "服务器本地时间，YYYY-MM-DD HH:mm:ss"
+          },
+          "username": {
+            "type": "string"
+          },
+          "token_name": {
+            "type": "string"
+          },
+          "token_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "model_name": {
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "cache_creation_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "amount_usd": {
+            "type": "number",
+            "format": "double",
+            "description": "原有总费用，USD，含赠金和正常两部分。"
+          },
+          "use_time": {
+            "type": "integer"
+          },
+          "is_stream": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "gift_quota": {
+            "type": "integer",
+            "format": "int64",
+            "description": "可选；仅存在新计费拆分记录时返回，内部 quota。"
+          },
+          "normal_quota": {
+            "type": "integer",
+            "format": "int64",
+            "description": "可选；仅存在新计费拆分记录时返回，内部 quota。"
+          },
+          "gift_amount_usd": {
+            "type": "number",
+            "format": "double",
+            "description": "可选；赠金部分费用，USD。"
+          },
+          "normal_amount_usd": {
+            "type": "number",
+            "format": "double",
+            "description": "可选；正常部分费用，USD。"
+          }
+        }
+      },
+      "SandboxLogs": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "integer"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SandboxLog"
+            }
+          },
+          "usage_summary": {
+            "type": "object",
+            "properties": {
+              "start_timestamp": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "end_timestamp": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "total_requests": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "total_prompt_tokens": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "total_completion_tokens": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "total_amount_usd": {
+                "type": "number",
+                "format": "double",
+                "description": "区间原有总费用 USD，不改变既有口径。"
+              }
+            }
+          }
+        }
+      },
+      "SandboxOrganizationCreate": {
+        "type": "object",
+        "properties": {
+          "organization_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "organization_id"
+        ]
+      },
+      "SandboxDeleted": {
+        "type": "object",
+        "properties": {
+          "token_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "deleted": {
+            "type": "boolean"
           }
         }
       }
@@ -7423,6 +8244,17 @@
           }
         ],
         "type": "combination"
+      },
+      "SandboxSecret": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Sandbox-Secret",
+        "description": "既有平台专用 Secret；不是管理员凭据，不能用于赠金发放。"
+      },
+      "SandboxKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "当前沙盒组织关联 Key，sk- 前缀；读写对象由此 Key 的归属决定，不能通过 token_id/user_id 改写目标。"
       }
     }
   },

@@ -35,6 +35,9 @@ const t = ((key: string, options?: Record<string, unknown>) => {
 }) as TFunction
 
 const baseApiKey: ApiKey = {
+  gift_group: '',
+  gift_quota: 0,
+  gift_used_quota: 0,
   id: 1,
   name: 'test',
   key: 'sk-test',
