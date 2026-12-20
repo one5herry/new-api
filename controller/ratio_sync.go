@@ -21,6 +21,7 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
@@ -132,6 +133,8 @@ func normalizeSyncValue(field string, value any) any {
 }
 
 func getLocalPricingSyncData() map[string]any {
+	model.LockModelPricingRead()
+	defer model.UnlockModelPricingRead()
 	data := billing_setting.GetPricingSyncData(map[string]any(ratio_setting.GetExposedData()))
 	data["image_ratio"] = ratio_setting.GetImageRatioCopy()
 	data["audio_ratio"] = ratio_setting.GetAudioRatioCopy()
@@ -319,6 +322,33 @@ func FetchUpstreamRatios(c *gin.Context) {
 
 			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(req.Timeout)*time.Second)
 			defer cancel()
+			if source := service.PricingSourceForURL(fullURL); source != "" {
+				snapshot, err := service.LoadPricingSource(ctx, source)
+				if err != nil {
+					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
+					return
+				}
+				modes := map[string]any{}
+				expressions := map[string]any{}
+				for name, candidates := range snapshot.Candidates {
+					// A preset never collapses multiple providers into the cheapest
+					// price. Root can select a provider in automatic pricing policy.
+					provider := model.GetAutomaticPricingConfig().Providers[name]
+					var selected []service.PricingCandidate
+					for _, candidate := range candidates {
+						if provider == "" || source != "models.dev" || candidate.Provider == provider {
+							selected = append(selected, candidate)
+						}
+					}
+					if len(selected) != 1 || selected[0].Reason != "" {
+						continue
+					}
+					modes[name] = billing_setting.BillingModeTieredExpr
+					expressions[name] = selected[0].Expression
+				}
+				ch <- upstreamResult{Name: uniqueName, Data: map[string]any{billing_setting.BillingModeField: modes, billing_setting.BillingExprField: expressions}}
+				return
+			}
 
 			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 			if err != nil {

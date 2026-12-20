@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -9,7 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"golang.org/x/sync/semaphore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -69,7 +71,19 @@ var modelPricingOptionKeys = []string{
 	"billing_setting.billing_expr", "billing_setting.billing_mode", billing_setting.PluginBillingExprOption,
 }
 
-var modelPricingMutationMu sync.Mutex
+var modelPricingMutation = semaphore.NewWeighted(1)
+
+const pricingRuntimeReaders = 1 << 30
+
+var pricingRuntimeLock = semaphore.NewWeighted(pricingRuntimeReaders)
+var runtimeModelPricing atomic.Pointer[map[string]map[string]any]
+
+// Source fetches and reservations always happen outside the pricing read lock.
+func LockModelPricingRead() { _ = LockModelPricingReadContext(context.Background()) }
+func LockModelPricingReadContext(ctx context.Context) error {
+	return pricingRuntimeLock.Acquire(ctx, 1)
+}
+func UnlockModelPricingRead() { pricingRuntimeLock.Release(1) }
 
 func IsModelPricingOption(key string) bool {
 	return slices.Contains(modelPricingOptionKeys, key)
@@ -95,7 +109,7 @@ func defaultPricingMaps() map[string]map[string]any {
 
 func readModelPricingMaps(db *gorm.DB) (map[string]map[string]any, map[string]bool, []string, error) {
 	var rows []Option
-	if err := db.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&rows).Error; err != nil {
+	if err := db.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Order(commonKeyCol).Find(&rows).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	values := defaultPricingMaps()
@@ -546,10 +560,20 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 }
 
 func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) error) error {
-	modelPricingMutationMu.Lock()
-	defer modelPricingMutationMu.Unlock()
+	return mutateModelPricingOptionsContext(context.Background(), mutate)
+}
+
+func mutateModelPricingOptionsContext(ctx context.Context, mutate func(*gorm.DB, map[string]map[string]any) error) error {
+	if err := modelPricingMutation.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer modelPricingMutation.Release(1)
 	var committed map[string]map[string]any
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize initial insertion across replicas before reading price maps.
+		if err := lockModelPricingRevision(tx); err != nil {
+			return err
+		}
 		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
 			return err
@@ -584,18 +608,68 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 			}
 		}
 		committed = values
-		return nil
+		return tx.Model(&Option{}).Where(commonKeyCol+" = ?", "ModelPricingRevision").Update("value", PricingSnapshotVersion(values)).Error
 	})
 	if err != nil {
+		return err
+	}
+	return publishModelPricing(ctx, committed, true)
+}
+
+func publishModelPricing(ctx context.Context, committed map[string]map[string]any, refreshCatalog bool) error {
+	// Reject malformed external option writes before changing any runtime field.
+	for _, key := range modelPricingOptionKeys {
+		for _, value := range committed[key] {
+			if strings.HasPrefix(key, "billing_setting.") {
+				if _, ok := value.(string); !ok {
+					return fmt.Errorf("%s must contain strings", key)
+				}
+				continue
+			}
+			number, ok := value.(float64)
+			if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
+				return fmt.Errorf("%s must contain finite non-negative prices", key)
+			}
+		}
+	}
+	if err := pricingRuntimeLock.Acquire(ctx, pricingRuntimeReaders); err != nil {
 		return err
 	}
 	for _, key := range modelPricingOptionKeys {
 		encoded, _ := common.Marshal(committed[key])
 		if err := updateOptionMap(key, string(encoded)); err != nil {
+			pricingRuntimeLock.Release(pricingRuntimeReaders)
 			return err
 		}
 	}
-	RefreshPricing()
+	runtimeModelPricing.Store(&committed)
+	pricingRuntimeLock.Release(pricingRuntimeReaders)
+	if refreshCatalog {
+		RefreshPricing()
+	}
 	ratio_setting.InvalidateExposedDataCache()
 	return nil
+}
+
+// A single SELECT reads the whole committed snapshot on every supported DB.
+func ReloadModelPricing(ctx context.Context) error {
+	if err := modelPricingMutation.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer modelPricingMutation.Release(1)
+	values, _, _, err := readModelPricingMaps(DB.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	// Read-side confirmation must not run the catalog's unrelated database
+	// queries on the first-call deadline. Its existing TTL refresh remains.
+	return publishModelPricing(ctx, values, false)
+}
+
+func lockModelPricingRevision(tx *gorm.DB) error {
+	row := Option{Key: "ModelPricingRevision", Value: ""}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return err
+	}
+	return lockForUpdate(tx).Where(commonKeyCol+" = ?", row.Key).First(&row).Error
 }

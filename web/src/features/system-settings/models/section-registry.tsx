@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { IoNetDeploymentSettingsSection } from '../integrations/ionet-deployment-settings-section'
 import type { ModelSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { AutomaticPricing } from './automatic-pricing'
 import { ClaudeSettingsCard } from './claude-settings-card'
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
@@ -35,6 +36,11 @@ function formatJsonForEditor(value: string, fallback: string) {
 }
 
 const MODELS_SECTIONS = [
+  {
+    id: 'automatic-pricing',
+    titleKey: 'Automatic model pricing',
+    build: () => <AutomaticPricing />,
+  },
   {
     id: 'global',
     titleKey: 'Global Model Configuration',

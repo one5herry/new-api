@@ -222,6 +222,8 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.GET("/request-alert/targets", controller.SearchRelayAlertTargets)
 			optionRoute.PUT("/passkey/domains", controller.UpdatePasskeyDomains)
 			optionRoute.GET("/model_pricing", controller.GetModelPricingConfig)
+			optionRoute.GET("/automatic_pricing", controller.GetAutomaticPricing)
+			optionRoute.PATCH("/automatic_pricing", controller.UpdateAutomaticPricing)
 			optionRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)
 			optionRoute.POST("/model_pricing/convert", controller.PreviewModelPricingConversion)
 			optionRoute.POST("/model_pricing/preview", controller.PreviewModelPricing)

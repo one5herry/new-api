@@ -1,9 +1,11 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -14,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -64,12 +67,40 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 }
 
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
+	pricingCtx := context.Background()
+	if model.GetAutomaticPricingConfig().Enabled && c.Request != nil {
+		pricingCtx = c.Request.Context()
+	}
+	if model.GetAutomaticPricingConfig().Enabled {
+		var cancel context.CancelFunc
+		pricingCtx, cancel = context.WithTimeout(pricingCtx, time.Duration(3000+model.GetAutomaticPricingConfig().WaitMilliseconds)*time.Millisecond)
+		defer cancel()
+		name := info.GetOriginModelName()
+		if err := model.LockModelPricingReadContext(pricingCtx); err != nil {
+			return hosttypes.PriceData{}, err
+		}
+		if matched := resolveBillingModelName(name); HasPriceOrRatioEntry(matched) {
+			name = matched
+		}
+		model.UnlockModelPricingRead()
+		if err := service.EnsureModelPricing(pricingCtx, name); err != nil {
+			return hosttypes.PriceData{}, fmt.Errorf("%s: %w", i18n.T(c, i18n.MsgRelayAutomaticPricingNotReady, map[string]any{"Model": name}), err)
+		}
+		info.AutomaticPricingModel = info.OriginModelName
+	}
+	if err := model.LockModelPricingReadContext(pricingCtx); err != nil {
+		return hosttypes.PriceData{}, err
+	}
+	defer model.UnlockModelPricingRead()
 	if info != nil {
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
 		}
 	}
 	billingModelName := info.GetBillingModelName()
+	if model.GetAutomaticPricingConfig().Enabled && !model.ModelPricingReady(billingModelName) {
+		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayAutomaticPricingNotReady, map[string]any{"Model": billingModelName}))
+	}
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
@@ -209,6 +240,33 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hosttypes.PriceData, error) {
+	pricingCtx := context.Background()
+	if model.GetAutomaticPricingConfig().Enabled && c.Request != nil {
+		pricingCtx = c.Request.Context()
+	}
+	if model.GetAutomaticPricingConfig().Enabled {
+		var cancel context.CancelFunc
+		pricingCtx, cancel = context.WithTimeout(pricingCtx, time.Duration(3000+model.GetAutomaticPricingConfig().WaitMilliseconds)*time.Millisecond)
+		defer cancel()
+	}
+	if model.GetAutomaticPricingConfig().Enabled && !model.ModelPricingReadyPerCall(info.OriginModelName) {
+		if err := service.EnsureModelPricing(pricingCtx, info.OriginModelName); err != nil {
+			return hosttypes.PriceData{}, fmt.Errorf("%s: %w", i18n.T(c, i18n.MsgRelayAutomaticPricingNotReady, map[string]any{"Model": info.OriginModelName}), err)
+		}
+	}
+	info.AutomaticPricingModel = info.OriginModelName
+	if err := model.LockModelPricingReadContext(pricingCtx); err != nil {
+		return hosttypes.PriceData{}, err
+	}
+	defer model.UnlockModelPricingRead()
+	if model.GetAutomaticPricingConfig().Enabled && !model.ModelPricingReadyPerCall(info.OriginModelName) {
+		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayAutomaticPricingNotReady, map[string]any{"Model": info.OriginModelName}))
+	}
+	if model.GetAutomaticPricingConfig().Enabled && billing_setting.GetBillingMode(info.OriginModelName) == billing_setting.BillingModeTieredExpr {
+		if _, fixed := ratio_setting.GetModelPrice(info.OriginModelName, true); !fixed {
+			return hosttypes.PriceData{}, fmt.Errorf("expression pricing is incompatible with this legacy per-call endpoint; configure a per-call price")
+		}
+	}
 	groupRatioInfo := HandleGroupRatio(c, info)
 
 	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)

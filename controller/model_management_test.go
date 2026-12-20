@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,12 +13,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayhelper "github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -64,7 +69,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, model.InitDB())
 	database = model.DB
 	model.LOG_DB = database
-	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}))
+	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}, &model.AutomaticPricingRecord{}, &model.PricingSourceSnapshot{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	for _, value := range restoreRatios {
 		require.NoError(t, value.restore("{}"))
 	}
@@ -107,6 +112,82 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), output), recorder.Body.String())
 	}
 	return recorder
+}
+
+func TestAutomaticPricingEntryPoints(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db := modelManagementDB(t, "sqlite", "")
+	previous := model.GetAutomaticPricingConfig()
+	t.Cleanup(func() {
+		encoded, _ := common.Marshal(previous)
+		require.NoError(t, model.UpdateOption(model.AutomaticPricingOption, string(encoded)))
+	})
+	for _, source := range []string{"basellm", "models.dev"} {
+		body := []byte(`{"native":{"models":{"unused-model":{"cost":{"input":1,"output":2}}}}}`)
+		if source == "basellm" {
+			body = []byte(`{"success":true,"data":{"billing_mode":{"entry-ui":"tiered_expr","entry-meta":"tiered_expr","entry-sql":"tiered_expr","entry-first":"tiered_expr"},"billing_expr":{"entry-ui":"tier(\"base\", p * 2.5 + c * 10)","entry-meta":"tier(\"base\", p * 3 + c * 9)","entry-sql":"tier(\"base\", p * 4 + c * 8)","entry-first":"tier(\"base\", p * 2.5 + c * 10)"}}}`)
+		}
+		require.NoError(t, db.Create(&model.PricingSourceSnapshot{Source: source, Body: body, FetchedAt: time.Now().Unix(), Version: "entry-fixture-v1"}).Error)
+	}
+	policy := model.DefaultAutomaticPricingConfig()
+	policy.Enabled = true
+	var response struct {
+		Success bool
+		Data    struct {
+			Records []model.AutomaticPricingRecord
+			Config  model.AutomaticPricingConfig
+		}
+	}
+	modelManagementRequest(t, UpdateAutomaticPricing, http.MethodPatch, "/api/option/automatic_pricing", policy, &response)
+	require.True(t, response.Success)
+	channel := AddChannelRequest{Mode: "single", Channel: &model.Channel{Type: 1, Name: "UI-channel", Key: "fixture", Models: "entry-ui", Group: "default", Status: 1}}
+	modelManagementRequest(t, AddChannel, http.MethodPost, "/api/channel/", channel, &response)
+	require.True(t, response.Success)
+	modelManagementRequest(t, CreateModelMeta, http.MethodPost, "/api/models/", model.Model{ModelName: "entry-meta", Status: 1, NameRule: model.NameRuleExact}, &response)
+	require.True(t, response.Success)
+	require.NoError(t, db.Exec("INSERT INTO channels (name, models, `key`) VALUES (?, ?, ?)", "external", "entry-sql", "fixture").Error)
+	_, err := service.RunAutomaticPricingScan(context.Background())
+	require.NoError(t, err)
+	for _, name := range []string{"entry-ui", "entry-meta", "entry-sql"} {
+		assert.True(t, model.ModelPricingReady(name), name)
+	}
+	modelManagementRequest(t, GetAutomaticPricing, http.MethodGet, "/api/option/automatic_pricing?models=entry-ui,entry-meta,entry-sql", nil, &response)
+	require.True(t, response.Success)
+	require.Len(t, response.Data.Records, 3)
+	for _, record := range response.Data.Records {
+		assert.Equal(t, "applied", record.Status)
+		assert.Equal(t, "entry-fixture-v1", record.SourceVersion)
+	}
+	// The exact same resolver feeds JSON, SSE, and Realtime. Its very first
+	// invocation must use the source expression and freeze a correct estimate.
+	require.NoError(t, db.Create(&model.Model{ModelName: "entry-first", NameRule: model.NameRuleExact}).Error)
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatOpenAIRealtime} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{OriginModelName: "entry-first", RelayFormat: format, UserGroup: "default", UsingGroup: "default", UserSetting: dto.UserSetting{AcceptUnsetRatioModel: true}, IsStream: true}
+		price, err := relayhelper.ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+		require.NoError(t, err)
+		assert.Equal(t, 1250, price.QuotaToPreConsume)
+		require.NotNil(t, info.TieredBillingSnapshot)
+		assert.Equal(t, info.OriginModelName, info.AutomaticPricingModel)
+		info.OriginModelName = "entry-unmatched"
+		_, err = relayhelper.ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+		require.Error(t, err, "AcceptUnset must not bypass automatic readiness")
+	}
+	// A task/per-call path must not reinterpret token coefficients as USD
+	// usage or fall back to a default ratio after the readiness gate.
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/task/submit", nil)
+	_, err = relayhelper.ModelPriceHelperPerCall(ctx, &relaycommon.RelayInfo{OriginModelName: "entry-ui"})
+	require.ErrorContains(t, err, "legacy per-call")
+	for name, expected := range ratio_setting.GetDefaultModelPriceMap() {
+		price, err := relayhelper.ModelPriceHelperPerCall(ctx, &relaycommon.RelayInfo{OriginModelName: name, UserGroup: "default", UsingGroup: "default"})
+		require.NoError(t, err)
+		assert.True(t, price.UsePrice)
+		assert.Equal(t, expected, price.ModelPrice)
+		break
+	}
+	assert.NotNil(t, service.PreConsumeBilling(ctx, 10, &relaycommon.RelayInfo{OriginModelName: "entry-unmatched"}))
 }
 
 func TestModelPricingConversionDatabaseMatrix(t *testing.T) {

@@ -76,6 +76,8 @@ var (
 )
 
 func GetPricing() []Pricing {
+	LockModelPricingRead()
+	defer UnlockModelPricingRead()
 	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
 		updatePricingLock.Lock()
 		defer updatePricingLock.Unlock()

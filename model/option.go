@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"maps"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
@@ -176,6 +178,10 @@ func InitOptionMap() {
 	common.OptionMap["CheckSensitiveEnabled"] = strconv.FormatBool(setting.CheckSensitiveEnabled)
 	common.OptionMap["DemoSiteEnabled"] = strconv.FormatBool(operation_setting.DemoSiteEnabled)
 	common.OptionMap["SelfUseModeEnabled"] = strconv.FormatBool(operation_setting.SelfUseModeEnabled)
+	automaticDefault, _ := common.Marshal(DefaultAutomaticPricingConfig())
+	common.OptionMap[AutomaticPricingOption] = string(automaticDefault)
+	automaticPolicy := DefaultAutomaticPricingConfig()
+	automaticPricingConfig.Store(&automaticPolicy)
 	common.OptionMap["ModelRequestRateLimitEnabled"] = strconv.FormatBool(setting.ModelRequestRateLimitEnabled)
 	common.OptionMap["CheckSensitiveOnPromptEnabled"] = strconv.FormatBool(setting.CheckSensitiveOnPromptEnabled)
 	common.OptionMap["StopOnSensitiveEnabled"] = strconv.FormatBool(setting.StopOnSensitiveEnabled)
@@ -210,6 +216,9 @@ func loadOptionsFromDatabase() {
 	options, _ := AllOption()
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
+		if IsModelPricingOption(option.Key) {
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -220,6 +229,9 @@ func loadOptionsFromDatabase() {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	if err := ReloadModelPricing(context.Background()); err != nil {
+		common.SysError(err.Error())
+	}
 }
 
 func SyncOptions(frequency int) {
@@ -231,6 +243,10 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == AutomaticPricingOption {
+		_, err := ParseAutomaticPricingConfig(value)
+		return err
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
@@ -253,6 +269,34 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == AutomaticPricingOption {
+		if err := modelPricingMutation.Acquire(context.Background(), 1); err != nil {
+			return err
+		}
+		defer modelPricingMutation.Release(1)
+		parsed, err := ParseAutomaticPricingConfig(value)
+		if err != nil {
+			return err
+		}
+		encoded, err := common.Marshal(parsed)
+		if err != nil {
+			return err
+		}
+		row := Option{Key: key, Value: string(encoded)}
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			if err := lockModelPricingRevision(tx); err != nil {
+				return err
+			}
+			return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+		}); err != nil {
+			return err
+		}
+		if err := updateOptionMap(key, row.Value); err != nil {
+			return err
+		}
+		NotifyAutomaticPricingChange()
+		return nil
+	}
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
 	}
@@ -349,6 +393,13 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	if key == AutomaticPricingOption {
+		parsed, err := ParseAutomaticPricingConfig(value)
+		if err != nil {
+			return err
+		}
+		automaticPricingConfig.Store(&parsed)
+	}
 	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)

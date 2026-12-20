@@ -127,6 +127,7 @@ func StartSystemTaskRunner() {
 		}
 
 		runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
+		QueueAutomaticPricingScan()
 		gopool.Go(func() {
 			logger.LogInfo(context.Background(), common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
 
@@ -158,6 +159,8 @@ func StartSystemTaskRunner() {
 				select {
 				case <-ticker.C:
 				case <-systemTaskWakeup:
+				case <-model.AutomaticPricingChanges:
+					QueueAutomaticPricingScan()
 				}
 				runPass()
 			}

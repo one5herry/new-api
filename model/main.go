@@ -380,6 +380,8 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&AutomaticPricingRecord{},
+		&PricingSourceSnapshot{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
