@@ -5293,7 +5293,7 @@
         "tags": [
           "沙盒"
         ],
-        "description": "新 Key 绑定 sandbox 用户。旧请求 {} 默认正常 5 USD、永久有效、sandbox 组、不绑定赠金且赠金余额为 0。正常旧字段 null 沿用省略语义。绑定赠金不会发放；赠金发放复用 POST /api/token/gift-adjust 的管理权限。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "description": "新 Key 绑定 sandbox 用户，name 固定为完整 organization_id，不追加时间、不截断，请求 name 不可覆盖。组织 ID 为 1–64 个 Unicode 字符。重复创建由原先每次新增改为拒绝：按真实组织-Key 关联检查任何未软删除 Key，禁用、过期、额度耗尽及历史时间戳命名 Key 均占位。返回 HTTP 200、success=false、code=SANDBOX_ORGANIZATION_KEY_EXISTS，无 data、无已存 Key 秘密。历史同组织多 Key 不删、不改名；全部软删除后可重建，保留历史关联与审计数据，不对普通 token.name 设置唯一约束。\n组织行写锁在事务首条语句获取，串行检查并原子插入 Token/关联，支持 SQLite/MySQL/PostgreSQL 独立连接及多进程，失败整笔回滚。旧请求 {} 默认正常 5 USD、永久有效、sandbox 组、不绑定赠金且赠金余额为 0。正常旧字段 null 沿用省略语义。绑定赠金不会发放；赠金发放复用 POST /api/token/gift-adjust 的管理权限。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
         "security": [
           {
             "SandboxSecret": []
@@ -5301,9 +5301,30 @@
         ],
         "responses": {
           "200": {
-            "description": "成功或既有业务错误（检查 success）；错误无 data。",
+            "description": "成功或业务错误（检查 success）；重复创建业务码为 SANDBOX_ORGANIZATION_KEY_EXISTS，错误无 data、无密钥。",
             "content": {
               "application/json": {
+                "examples": {
+                  "created": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "organization_id": "org-123456",
+                        "name": "org-123456",
+                        "token_id": 101,
+                        "key": "sk-example-only"
+                      }
+                    }
+                  },
+                  "duplicate": {
+                    "value": {
+                      "success": false,
+                      "code": "SANDBOX_ORGANIZATION_KEY_EXISTS",
+                      "message": "sandbox organization already has an undeleted key"
+                    }
+                  }
+                },
                 "schema": {
                   "allOf": [
                     {
@@ -5362,7 +5383,10 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "完整组织 ID，支持 Unicode；不按字节截断。"
             }
           }
         ]
@@ -5442,7 +5466,7 @@
         "tags": [
           "沙盒"
         ],
-        "description": "不删除组织与关联历史，不操作其他 Key。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
+        "description": "软删除当前 Key，不删除组织与关联历史，不操作其他 Key。组织下所有既有 Key 均软删除后可重新创建；禁用、过期、额度耗尽不会释放名额。与创建并发时，创建检查仍看到未删除 Key 则拒绝，可在删除完成后重试。\n保持既有响应兼容，客户端须容忍新增响应字段。配置/参数错误仍返回 HTTP 200、success=false；赠金余额写入字段一律返回 403。",
         "security": [
           {
             "SandboxSecret": [],
@@ -5839,6 +5863,10 @@
           },
           "message": {
             "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "可选稳定业务码；组织重复创建 Key 时为 SANDBOX_ORGANIZATION_KEY_EXISTS。"
           }
         },
         "required": [
@@ -5869,6 +5897,7 @@
       },
       "SandboxTokenCreate": {
         "type": "object",
+        "description": "保留原创建字段。name 由后端固定为完整 organization_id，额外传入 name 不会覆盖；有未软删除关联 Key 时拒绝创建。",
         "properties": {
           "remain_amount_usd": {
             "type": "number",
@@ -5937,7 +5966,9 @@
             "format": "int64"
           },
           "organization_id": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 64,
+            "description": "完整业务组织 ID，支持 Unicode。"
           },
           "created": {
             "type": "boolean"
@@ -5988,7 +6019,9 @@
                 "format": "int64"
               },
               "name": {
-                "type": "string"
+                "type": "string",
+                "description": "新 Key 名称等于完整 organization_id，不追加时间、不截断；历史 Key 名称不变。",
+                "example": "org-123456"
               },
               "key": {
                 "type": "string",
@@ -6236,7 +6269,9 @@
         "properties": {
           "organization_id": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "去除首尾空白后为 1–64 个 Unicode 字符，支持中文及 emoji。"
           }
         },
         "required": [

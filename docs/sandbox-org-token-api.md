@@ -6,9 +6,10 @@
 
 - API Key 在系统内部对应 `token`
 - 所有沙盒 Key 都绑定到专用用户 `sandbox`
-- 组织与 Key 为一对多关系
-- 同一个 `organization_id` 可多次创建新 Key
-- 创建新 Key 时不影响旧 Key，旧 Key 保持原状
+- 组织可保留多条历史 Key 关联，但默认最多允许一把未软删除的 Key
+- 同一个 `organization_id` 已关联任何未软删除 Key 时，拒绝再次创建；禁用、过期、额度耗尽仍占位
+- 通过现有删除接口软删除 Key 后才可重建；历史关联、旧 Key 名称、密钥、额度与赠金代次均保留
+- 历史同组织多 Key 不清理、不改名、不迁移；只要其中任一 Key 未软删除，就不能新增
 
 ### 联调环境
 
@@ -79,7 +80,7 @@ Authorization: Bearer sk-xxxxxxxx
 
 说明：
 
-- `organization_id` 全局唯一
+- `organization_id` 全局唯一，去除首尾空白后为 1–64 个 Unicode 字符，支持中文和 emoji，不按字节截断
 - 接口 `1` 建议按幂等方式设计：重复创建同一组织时，直接返回已存在记录
 
 #### 2. `sandbox_org_tokens`
@@ -97,8 +98,9 @@ Authorization: Bearer sk-xxxxxxxx
 说明：
 
 - 一条记录代表“某次为某个组织生成了一把 Key”
-- 同一个组织可对应多条记录
-- 新建 Key 时仅新增一条关联记录，不处理旧记录
+- 同一个组织可对应多条历史记录，但新建时按真实关联检查 `tokens.deleted_at IS NULL`，不按名称判断，也不按启用状态或剩余额度判断
+- 新建成功仅新增一条关联记录，不删除或改写旧关联；软删除 Key 不删除关联。历史关联即使自身被软删除，仍参与未删除 Key 的占位判断
+- 不对普通 Key 的 `tokens.name` 增加全局唯一约束；未关联该组织的同名 Key 不占位
 
 ### 固定配置项、默认值与金额单位
 
@@ -112,7 +114,7 @@ Authorization: Bearer sk-xxxxxxxx
 | `model_limits`         | 固定值                     |
 | `allow_ips`            | 固定值                     |
 | `cross_group_retry`    | 固定值                     |
-| `token.name`           | 固定为 `组织id + 当前时间(精确到秒)` |
+| `token.name`           | 固定为完整 `organization_id`，不追加时间、不截断、不接受请求 `name` 覆盖 |
 
 接口 `3` 允许调用方显式传入以下初始配置：
 
@@ -356,7 +358,7 @@ curl -X PUT "https://hk.apitoken.ai/api/sandbox/token/self" \
 
 ## 3. API Key 创建接口
 
-为指定组织新增一把新的沙盒 Key，并建立新的组织-Key 关联记录。
+为尚无未软删除 Key 的指定组织创建沙盒 Key，并建立组织-Key 历史关联记录。重复创建由原先的“每次新增”改为明确拒绝，调用方须检查 `success` 和业务码。
 
 ### 请求
 
@@ -402,28 +404,31 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ### 处理规则
 
 - 要求 `organization_id` 已存在于 `sandbox_organizations`
-- 每次调用都新建一把 Key
-- 每次调用都新增一条 `sandbox_org_tokens` 记录
-- 不禁用旧 Key
-- 不删除旧 Key
+- 先锁定已有组织行，在同一事务内检查关联、插入 Token 与关联并提交；不使用无锁 count，首建也受锁保护
+- SQLite 在事务的第一条语句执行组织行写操作，先取得写锁再建立读取快照；MySQL/PostgreSQL 通过同一写操作取得组织行锁。锁保持到事务提交或回滚，独立连接和多进程调用也只能有一次创建成功
+- 唯一性以真实组织-Key 关联及 Key 未软删除为准；禁用、过期、额度耗尽也必须拒绝，历史时间戳名称及历史多 Key 同样适用
+- 重复创建不返回已存 Key 的秘密，不默认为成功，也不改写旧 Key、额度、赠金或赠金代次
+- 既有删除接口软删除 Key 后可新建；保留全部历史关联。创建与删除并发时，创建检查仍看到未删除 Key 就拒绝，可在删除完成后重试；删除已可见则允许新建
+- 仅成功创建才新增一把 Key 和一条 `sandbox_org_tokens` 记录；任一步失败整笔回滚，不留下孤立 Token 或关联
+- 不禁用、不删除、不改名历史 Key，无需数据库迁移，历史重复关联不会导致启动失败
 - 新 Key 绑定到专用用户 `sandbox`
 - `remain_amount_usd` 未传时默认按 `5.0 USD` 创建
 - `expired_time` 未传时默认按永久有效创建
 - `group` 仅支持 `sandbox` 和 `sandbox-China`
 - `group` 未传或传空字符串时默认按 `sandbox` 创建
-- `token.name` 固定为 `organization_id + 当前时间(精确到秒)`，建议格式为 `{organization_id}-{yyyyMMddHHmmss}`
+- `token.name` 固定为完整 `organization_id`，请求中额外传入 `name` 不会覆盖名称
 - `user_id`、`unlimited_quota`、`model_limits_enabled`、`model_limits`、`allow_ips`、`cross_group_retry` 等配置仍由后端固定
 - 后端收到 USD 金额后需换算成系统内部 `quota` 再写入 `token.remain_quota`
 
-### 建议命名规则
+### 命名规则
 
-新 Key 的 `token.name` 固定为组织 ID 加当前时间，便于日志排查并区分多次发放，例如：
+新 Key 的 `token.name` 固定为完整组织 ID，例如：
 
 ```text
-org-123456-20260608153045
+org-123456
 ```
 
-若名称长度超过系统限制，建议保留前缀并追加短哈希，但整体规则仍保持“组织 ID + 秒级时间”可识别。
+组织 ID 上限为 64 个 Unicode 字符（可能超过 50 字节）；现有 `tokens.name` 的字符串列可容纳此长度，不沿用原 50 字节截断，也不添加哈希或时间后缀。历史 Key 保留原有名称，通过 `token_id` 及关联记录区分历次创建。
 
 ### 建议校验规则
 
@@ -442,7 +447,7 @@ org-123456-20260608153045
     "sandbox_organization_id": 1,
     "relation_id": 12,
     "token_id": 101,
-    "name": "org-123456-20260608153045",
+    "name": "org-123456",
     "key": "sk-abc123xyz456",
     "group": "sandbox",
     "remain_amount_usd": 5.0,
@@ -456,6 +461,7 @@ org-123456-20260608153045
 
 - `X-Sandbox-Secret` 错误或缺失
 - `organization_id` 不存在
+- 组织已关联未软删除的 Key：沿用业务错误 HTTP `200`，`success=false`，稳定业务码 `SANDBOX_ORGANIZATION_KEY_EXISTS`；无 `data`、无密钥。禁用、过期、额度耗尽不是删除
 - `remain_amount_usd` 非法
 - `expired_time` 非法
 - `group` 非法
@@ -464,6 +470,16 @@ org-123456-20260608153045
 - `sandbox` 用户不具备目标分组权限
 - `sandbox` 用户 token 数量已达到系统限制
 - `sandbox` 用户余额不足以支撑后续使用
+
+重复创建响应示例（HTTP `200`）：
+
+```json
+{
+  "success": false,
+  "code": "SANDBOX_ORGANIZATION_KEY_EXISTS",
+  "message": "sandbox organization already has an undeleted key"
+}
+```
 
 ### 请求示例
 
@@ -482,7 +498,7 @@ curl -X POST "https://hk.apitoken.ai/api/sandbox/organizations/org-123456/tokens
 
 ## 4. API Key 删除接口
 
-由平台使用当前 Key 和专用 Secret 调用，删除该 Key。
+由平台使用当前 Key 和专用 Secret 调用，软删除该 Key，保留 Token 历史数据与组织关联用于审计。组织下所有既有 Key 均软删除后，可重新调用创建接口；只禁用、过期或耗尽额度不会释放名额。
 
 ### 请求
 
@@ -500,7 +516,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ### 处理规则
 
 - 只删除当前鉴权 Key 对应的 `token`
-- 删除方式建议与系统现有 `token` 保持一致，采用软删除
+- 沿用系统现有 `token` 软删除，未软删除 Key 全部删除后才释放组织创建名额
 - 不删除 `sandbox_organizations` 记录
 - 不删除 `sandbox_org_tokens` 历史关联记录
 - 删除后该 Key 立即失效，不能再用于任何接口调用
@@ -602,7 +618,7 @@ Authorization: Bearer sk-xxxxxxxx
         "request_id": "req_001",
         "created_at": "2026-06-06 10:00:00",
         "username": "sandbox",
-        "token_name": "org-123456-20260608153045",
+        "token_name": "org-123456",
         "token_id": 101,
         "model_name": "gpt-4o",
         "prompt_tokens": 100,
@@ -704,7 +720,7 @@ Authorization: Bearer sk-xxxxxxxx
   "message": "",
   "data": {
     "object": "token_usage",
-    "name": "org-123456-20260608153045",
+    "name": "org-123456",
     "total_granted_usd": 5.0,
     "total_used_usd": 1.75,
     "total_available_usd": 3.25,
@@ -753,7 +769,7 @@ curl "https://hk.apitoken.ai/api/sandbox/usage/token/" \
 
 ## 赠金扩展与旧版本兼容
 
-这次扩展不新增沙盒路径，也不改变原有鉴权、状态码、字段类型、金额单位或正常额度含义。组织创建和删除 Key 的行为保持原样；创建、更新的成功 `data` 增加 `gift_group`、`gift_quota`、`gift_used_quota`，余额查询还增加 `gift_available_usd`、`gift_used_usd`。客户端应按字段名解析并容忍未知响应字段。
+赠金扩展不新增沙盒路径，继续沿用既有鉴权、状态码、字段类型、金额单位和正常额度含义。当前 Key 命名及未软删除唯一规则见第 3 节，重复创建已明确改为拒绝，原有创建请求字段保留。创建、更新的成功 `data` 包含 `gift_group`、`gift_quota`、`gift_used_quota`，余额查询还包含 `gift_available_usd`、`gift_used_usd`。客户端应按字段名解析并容忍未知响应字段。
 
 - 创建仍可传 `{}` 或原有格式，默认正常额度 5 USD、永久有效、`sandbox` 分组；赠金默认为 0、不绑定赠金分组。旧字段的 `null` 行为保持原样：创建按未提供处理，更新的两个必填字段传 `null` 仍失败。
 - `gift_group` 为唯一新增可写字段，不是必填字段。省略时创建不绑定、更新保留原绑定；字符串会去除首尾空白，空字符串显式解除绑定；`null` 与非字符串为业务错误。更新仍需原有的 `remain_amount_usd`、`expired_time`，不能用仅含赠金字段的请求绕过旧校验。
@@ -807,7 +823,7 @@ curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
   "message": "",
   "data": {
     "object": "token_usage",
-    "name": "org-123456-20260608153045",
+    "name": "org-123456",
     "total_granted_usd": 5,
     "total_used_usd": 1.75,
     "total_available_usd": 3.25,
@@ -947,6 +963,8 @@ curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
 
 ### 3. 为组织新增 Key，指定初始额度与有效期
 
+以下创建示例与步骤 2、3.1 为互斥选项；同一组织已成功创建后再次执行会返回 `SANDBOX_ORGANIZATION_KEY_EXISTS`，须先通过删除接口软删除全部旧 Key，或改用其他组织。
+
 ```bash
 curl -X POST "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens" \
   -H "Content-Type: application/json" \
@@ -1031,8 +1049,8 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 ### 关键业务语义
 
 - 接口 `1` 只建组织，不建 Key
-- 接口 `3` 每次调用都新增一把 Key
-- 接口 `3` 不处理旧 Key
+- 接口 `3` 仅在组织无未软删除 Key 时新增；重复创建返回 HTTP `200`、`success=false`、`code=SANDBOX_ORGANIZATION_KEY_EXISTS`
+- 接口 `3` 名称等于完整组织 ID，不修改旧 Key；禁用、过期、耗尽仍占位，软删除后可重建并保留历史关联
 - 接口 `2` 修改后自动恢复 Key 状态，需同时携带 Key 和 `X-Sandbox-Secret`
 - 接口 `4` 删除当前 Key，需同时携带 Key 和 `X-Sandbox-Secret`
 - 接口 `5` 只查当前 Key 自己的消费日志

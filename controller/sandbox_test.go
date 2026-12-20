@@ -1,11 +1,17 @@
 package controller
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,13 +23,18 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 type sandboxAPIResponse struct {
 	Success bool            `json:"success"`
 	Message string          `json:"message"`
+	Code    string          `json:"code"`
 	Data    json.RawMessage `json:"data"`
 }
 
@@ -101,8 +112,17 @@ func setupSandboxControllerTest(t *testing.T) {
 	originalLogDatabaseType := common.LogDatabaseType()
 	originalUserUsableGroups := setting.UserUsableGroups2JSONString()
 	originalGroupRatio := ratio_setting.GroupRatio2JSONString()
+	originalSecret := common.SandboxSecret
+	common.SandboxSecret = "sandbox-test-secret"
 
 	common.SQLitePath = filepath.Join(t.TempDir(), "sandbox-controller-test.db") + "?_busy_timeout=30000"
+	t.Setenv("SQL_DSN", "local")
+	t.Setenv("LOG_SQL_DSN", "")
+	if dialect := os.Getenv("SANDBOX_TEST_DIALECT"); dialect != "" && dialect != "sqlite" {
+		require.Contains(t, []string{"mysql", "postgres"}, dialect)
+		_, dsn := newAuditTestDatabase(t, dialect, os.Getenv("TEST_"+strings.ToUpper(dialect)+"_DSN"))
+		t.Setenv("SQL_DSN", dsn)
+	}
 	common.RedisEnabled = false
 	common.DebugEnabled = false
 	common.IsMasterNode = true
@@ -121,6 +141,7 @@ func setupSandboxControllerTest(t *testing.T) {
 			require.NoError(t, sqlDB.Close())
 		}
 		common.SQLitePath = originalSQLitePath
+		common.SandboxSecret = originalSecret
 		common.RedisEnabled = originalRedisEnabled
 		common.DebugEnabled = originalDebugEnabled
 		common.IsMasterNode = originalMasterNode
@@ -266,7 +287,7 @@ func TestSandboxOrganizationAndTokenCreation(t *testing.T) {
 	require.Equal(t, "sandbox", defaultToken.Group)
 	require.Equal(t, 5.0, defaultToken.RemainAmountUSD)
 	require.Equal(t, int64(-1), defaultToken.ExpiredTime)
-	require.True(t, strings.HasPrefix(defaultToken.Name, "org-123456-"))
+	require.Equal(t, "org-123456", defaultToken.Name)
 	require.True(t, strings.HasPrefix(defaultToken.Key, "sk-"))
 
 	tokenModel, err := model.GetTokenById(defaultToken.TokenID)
@@ -280,7 +301,8 @@ func TestSandboxOrganizationAndTokenCreation(t *testing.T) {
 	require.Equal(t, organization.ID, relation.SandboxOrganizationId)
 
 	expiredTime := time.Now().Add(24 * time.Hour).Unix()
-	customToken := createSandboxTokenForTest(t, router, "org-123456", gin.H{
+	createSandboxOrganizationForTest(t, router, "org-custom")
+	customToken := createSandboxTokenForTest(t, router, "org-custom", gin.H{
 		"remain_amount_usd": 8.5,
 		"expired_time":      expiredTime,
 	})
@@ -289,7 +311,8 @@ func TestSandboxOrganizationAndTokenCreation(t *testing.T) {
 	require.Equal(t, 8.5, customToken.RemainAmountUSD)
 	require.Equal(t, expiredTime, customToken.ExpiredTime)
 
-	chinaToken := createSandboxTokenForTest(t, router, "org-123456", gin.H{
+	createSandboxOrganizationForTest(t, router, "org-china")
+	chinaToken := createSandboxTokenForTest(t, router, "org-china", gin.H{
 		"group": "sandbox-China",
 	})
 	require.Equal(t, "sandbox-China", chinaToken.Group)
@@ -313,7 +336,271 @@ func TestSandboxOrganizationAndTokenCreation(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.SandboxOrgToken{}).
 		Where("sandbox_organization_id = ?", organization.ID).
 		Count(&relationCount).Error)
-	require.Equal(t, int64(3), relationCount)
+	require.Equal(t, int64(1), relationCount)
+}
+
+func TestSandboxOrganizationKeyUniqueness(t *testing.T) {
+	setupSandboxControllerTest(t)
+	var version string
+	versionQuery := "SELECT VERSION()"
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	require.NoError(t, model.DB.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database engine: %s %s", common.MainDatabaseType(), version)
+	router := newSandboxTestRouter()
+	user := seedSandboxUser(t)
+	headers := map[string]string{"X-Sandbox-Secret": common.SandboxSecret}
+	for _, organizationID := range []string{strings.Repeat("a", 64), strings.Repeat("组", 64), strings.Repeat("😀", 64)} {
+		createSandboxOrganizationForTest(t, router, organizationID)
+		// A normal key with the same name has no organization association.
+		key, err := common.GenerateKey()
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: key, Name: organizationID}).Error)
+		data := createSandboxTokenForTest(t, router, organizationID, gin.H{"name": "caller-cannot-override"})
+		assert.Equal(t, organizationID, data.Name)
+		token, err := model.GetTokenById(data.TokenID)
+		require.NoError(t, err)
+		assert.Equal(t, organizationID, token.Name)
+	}
+	tooLong := performSandboxRequest(t, router, http.MethodPost, "/api/sandbox/organizations",
+		gin.H{"organization_id": strings.Repeat("组", 65)}, headers)
+	assert.False(t, decodeSandboxResponse(t, tooLong).Success)
+	assert.Contains(t, decodeSandboxResponse(t, tooLong).Message, "64")
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		expiry int64
+		quota  int
+	}{
+		{"enabled", common.TokenStatusEnabled, -1, 100},
+		{"disabled", common.TokenStatusDisabled, -1, 100},
+		{"expired", common.TokenStatusExpired, common.GetTimestamp() - 1, 100},
+		{"exhausted", common.TokenStatusExhausted, -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			organizationID := "org-legacy-" + tc.name
+			organization := createSandboxOrganizationForTest(t, router, organizationID)
+			key, err := common.GenerateKey()
+			require.NoError(t, err)
+			legacy := model.Token{UserId: user.Id, Key: key, Name: organizationID + "-20260608153045",
+				Status: tc.status, ExpiredTime: tc.expiry, RemainQuota: tc.quota,
+				GiftGroup: "sandbox", GiftQuota: 17, GiftUsedQuota: 19, GiftGeneration: 23}
+			require.NoError(t, model.DB.Create(&legacy).Error)
+			relation := model.SandboxOrgToken{SandboxOrganizationId: organization.ID, TokenId: legacy.Id}
+			require.NoError(t, relation.Insert())
+			var before model.Token
+			require.NoError(t, model.DB.First(&before, legacy.Id).Error)
+			recorder := performSandboxRequest(t, router, http.MethodPost,
+				"/api/sandbox/organizations/"+organizationID+"/tokens",
+				gin.H{"remain_amount_usd": 9, "expired_time": -1, "gift_group": "sandbox"}, headers)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			response := decodeSandboxResponse(t, recorder)
+			assert.False(t, response.Success)
+			assert.Equal(t, "SANDBOX_ORGANIZATION_KEY_EXISTS", response.Code)
+			assert.Equal(t, model.ErrSandboxOrganizationHasToken.Error(), response.Message)
+			assert.Empty(t, response.Data)
+			assert.NotContains(t, recorder.Body.String(), key)
+			var after model.Token
+			require.NoError(t, model.DB.First(&after, legacy.Id).Error)
+			assert.Equal(t, before, after, "rejecting creation must preserve all existing token fields")
+			var relations []model.SandboxOrgToken
+			require.NoError(t, model.DB.Unscoped().Where("sandbox_organization_id = ?", organization.ID).Find(&relations).Error)
+			assert.Equal(t, []model.SandboxOrgToken{relation}, relations)
+		})
+	}
+
+	organization := createSandboxOrganizationForTest(t, router, "org-legacy-many")
+	var legacyKeys []model.Token
+	for i := range 2 {
+		key, err := common.GenerateKey()
+		require.NoError(t, err)
+		legacy := model.Token{UserId: user.Id, Key: key, Name: fmt.Sprintf("org-legacy-many-2026060815304%d", i),
+			Group: "sandbox", Status: common.TokenStatusEnabled, ExpiredTime: -1}
+		require.NoError(t, model.DB.Create(&legacy).Error)
+		require.NoError(t, (&model.SandboxOrgToken{SandboxOrganizationId: organization.ID, TokenId: legacy.Id}).Insert())
+		legacyKeys = append(legacyKeys, legacy)
+	}
+	for _, legacy := range legacyKeys {
+		response := decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodPost,
+			"/api/sandbox/organizations/org-legacy-many/tokens", gin.H{}, headers))
+		assert.Equal(t, "SANDBOX_ORGANIZATION_KEY_EXISTS", response.Code)
+		deleted := performSandboxRequest(t, router, http.MethodDelete, "/api/sandbox/token/self", nil,
+			map[string]string{"X-Sandbox-Secret": common.SandboxSecret, "Authorization": "Bearer sk-" + legacy.Key})
+		require.True(t, decodeSandboxResponse(t, deleted).Success)
+	}
+	replacement := createSandboxTokenForTest(t, router, "org-legacy-many", gin.H{})
+	assert.Equal(t, "org-legacy-many", replacement.Name)
+	var relations []model.SandboxOrgToken
+	require.NoError(t, model.DB.Unscoped().Where("sandbox_organization_id = ?", organization.ID).Find(&relations).Error)
+	assert.Len(t, relations, 3, "soft deletion must retain every historical association")
+	for _, legacy := range legacyKeys {
+		var retained model.Token
+		require.NoError(t, model.DB.Unscoped().First(&retained, legacy.Id).Error)
+		assert.True(t, retained.DeletedAt.Valid)
+		assert.Equal(t, legacy.Name, retained.Name)
+		assert.Equal(t, legacy.Key, retained.Key)
+	}
+	for _, secret := range []string{"", "wrong-secret"} {
+		denied := performSandboxRequest(t, router, http.MethodPost,
+			"/api/sandbox/organizations/org-legacy-many/tokens", gin.H{}, map[string]string{"X-Sandbox-Secret": secret})
+		assert.Equal(t, http.StatusUnauthorized, denied.Code)
+		assert.Empty(t, decodeSandboxResponse(t, denied).Code, "authentication must run before organization lookup")
+	}
+}
+
+func TestSandboxOrganizationKeyCreationRollback(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	seedSandboxUser(t)
+	createSandboxOrganizationForTest(t, router, "org-rollback")
+	callback := "sandbox_test_fail_association"
+	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema.Name == "SandboxOrgToken" {
+			tx.AddError(errors.New("association write failed"))
+		}
+	}))
+	t.Cleanup(func() { model.DB.Callback().Create().Remove(callback) })
+	recorder := performSandboxRequest(t, router, http.MethodPost, "/api/sandbox/organizations/org-rollback/tokens", gin.H{},
+		map[string]string{"X-Sandbox-Secret": common.SandboxSecret})
+	assert.False(t, decodeSandboxResponse(t, recorder).Success)
+	var tokens, relations int64
+	require.NoError(t, model.DB.Unscoped().Model(&model.Token{}).Count(&tokens).Error)
+	require.NoError(t, model.DB.Unscoped().Model(&model.SandboxOrgToken{}).Count(&relations).Error)
+	assert.Zero(t, tokens, "failed association insert must roll back its token, including soft-deleted rows")
+	assert.Zero(t, relations)
+	require.NoError(t, model.DB.Callback().Create().Remove(callback))
+	replacement := createSandboxTokenForTest(t, router, "org-rollback", gin.H{})
+	assert.Equal(t, "org-rollback", replacement.Name)
+	// A token insert failure must also leave no association and release the lock.
+	other := createSandboxOrganizationForTest(t, router, "org-token-failure")
+	token := &model.Token{Key: strings.TrimPrefix(replacement.Key, "sk-")}
+	_, err := model.CreateSandboxOrganizationToken(other.ID, token)
+	require.Error(t, err)
+	require.NoError(t, model.DB.Model(&model.SandboxOrgToken{}).Where("sandbox_organization_id = ?", other.ID).Count(&relations).Error)
+	assert.Zero(t, relations)
+	createSandboxTokenForTest(t, router, "org-token-failure", gin.H{})
+}
+
+// This helper runs only in a separate test process. No in-process mutex or shared
+// connection pool can make the parent test pass: each child opens its own pool.
+func TestSandboxOrganizationKeyCreateProcess(t *testing.T) {
+	dsn := os.Getenv("SANDBOX_CREATE_PROCESS_DSN")
+	if dsn == "" {
+		t.Skip("subprocess helper")
+	}
+	var driver gorm.Dialector
+	switch os.Getenv("SANDBOX_CREATE_PROCESS_KIND") {
+	case "mysql":
+		driver = mysql.Open(dsn)
+	case "postgres":
+		driver = postgres.Open(dsn)
+	default:
+		driver = sqlite.Open(dsn)
+	}
+	var err error
+	model.DB, err = gorm.Open(driver, &gorm.Config{})
+	require.NoError(t, err)
+	var organization model.SandboxOrganization
+	require.NoError(t, model.DB.Where("organization_id = ?", "org-concurrent").First(&organization).Error)
+	key, err := common.GenerateKey()
+	require.NoError(t, err)
+	token := &model.Token{UserId: 1, Key: key, ExpiredTime: -1, CreatedTime: common.GetTimestamp()}
+	fmt.Println("sandbox-create-ready")
+	_, err = bufio.NewReader(os.Stdin).ReadString('\n')
+	require.NoError(t, err)
+	fmt.Println("sandbox-create-starting")
+	_, err = model.CreateSandboxOrganizationToken(organization.Id, token)
+	if errors.Is(err, model.ErrSandboxOrganizationHasToken) {
+		fmt.Println("sandbox-create-duplicate")
+		return
+	}
+	require.NoError(t, err)
+	fmt.Println("sandbox-create-success")
+}
+
+func TestSandboxOrganizationKeyConcurrentProcesses(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	seedSandboxUser(t)
+	organization := createSandboxOrganizationForTest(t, router, "org-concurrent")
+	dsn, kind := os.Getenv("SQL_DSN"), os.Getenv("SANDBOX_TEST_DIALECT")
+	if kind == "" || kind == "sqlite" {
+		dsn, kind = common.SQLitePath, "sqlite"
+	}
+	var current model.Token
+	for generation := range 2 {
+		// Hold the organization lock until both processes reach creation. In the
+		// second round, soft deletion is in flight while both creations begin.
+		lock := model.DB.Begin()
+		require.NoError(t, lock.Error)
+		t.Cleanup(func() { lock.Rollback() })
+		require.NoError(t, lock.Model(&model.SandboxOrganization{}).Where("id = ?", organization.ID).
+			UpdateColumn("updated_time", gorm.Expr("updated_time")).Error)
+		if generation != 0 {
+			require.NoError(t, lock.Delete(&current).Error)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		t.Cleanup(cancel)
+		var processes []*exec.Cmd
+		var scanners []*bufio.Scanner
+		var starts []io.WriteCloser
+		for range 2 {
+			process := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSandboxOrganizationKeyCreateProcess$", "-test.v")
+			process.Env = append(os.Environ(), "SANDBOX_CREATE_PROCESS_DSN="+dsn, "SANDBOX_CREATE_PROCESS_KIND="+kind)
+			stdout, err := process.StdoutPipe()
+			require.NoError(t, err)
+			stdin, err := process.StdinPipe()
+			require.NoError(t, err)
+			process.Stderr = os.Stderr
+			require.NoError(t, process.Start())
+			t.Cleanup(func() { _ = process.Process.Kill() })
+			scanner := bufio.NewScanner(stdout)
+			ready := false
+			for scanner.Scan() {
+				if scanner.Text() == "sandbox-create-ready" {
+					ready = true
+					break
+				}
+			}
+			require.True(t, ready, "child must open its independent database connection")
+			processes, scanners = append(processes, process), append(scanners, scanner)
+			starts = append(starts, stdin)
+		}
+		for i, stdin := range starts {
+			_, err := stdin.Write([]byte("\n"))
+			require.NoError(t, err)
+			require.NoError(t, stdin.Close())
+			require.True(t, scanners[i].Scan())
+			require.Equal(t, "sandbox-create-starting", scanners[i].Text())
+		}
+		require.NoError(t, lock.Commit().Error)
+		results := map[string]int{}
+		for i, process := range processes {
+			for scanners[i].Scan() {
+				results[scanners[i].Text()]++
+			}
+			require.NoError(t, scanners[i].Err())
+			require.NoError(t, process.Wait())
+		}
+		cancel()
+		assert.Equal(t, 1, results["sandbox-create-success"])
+		assert.Equal(t, 1, results["sandbox-create-duplicate"])
+		var tokens []model.Token
+		var relations []model.SandboxOrgToken
+		require.NoError(t, model.DB.Find(&tokens).Error)
+		require.NoError(t, model.DB.Unscoped().Find(&relations).Error)
+		require.Len(t, tokens, 1)
+		require.Len(t, relations, generation+1)
+		current = tokens[0]
+		assert.Equal(t, "org-concurrent", current.Name)
+		assert.Equal(t, current.Id, relations[generation].TokenId)
+		assert.Equal(t, organization.ID, relations[generation].SandboxOrganizationId)
+		var totalTokens int64
+		require.NoError(t, model.DB.Unscoped().Model(&model.Token{}).Count(&totalTokens).Error)
+		assert.Equal(t, int64(generation+1), totalTokens, "no orphaned or partially created token")
+	}
 }
 
 func TestSandboxTokenUsage(t *testing.T) {
@@ -344,7 +631,9 @@ func TestSandboxTokenUsage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			common.QuotaPerUnit = tc.quotaPerUnit
-			tokenData := createSandboxTokenForTest(t, router, "org-usage", gin.H{})
+			organizationID := "org-usage-" + strings.ReplaceAll(tc.name, " ", "-")
+			createSandboxOrganizationForTest(t, router, organizationID)
+			tokenData := createSandboxTokenForTest(t, router, organizationID, gin.H{})
 			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", tokenData.TokenID).
 				Updates(map[string]any{
 					"status": tc.status, "expired_time": tc.expiresAt,

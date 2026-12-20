@@ -2,10 +2,15 @@ package model
 
 import (
 	"errors"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+const SandboxOrganizationIDMaxLength = 64
+
+var ErrSandboxOrganizationHasToken = errors.New("sandbox organization already has an undeleted key")
 
 type SandboxOrganization struct {
 	Id             int            `json:"id"`
@@ -38,6 +43,9 @@ func CreateOrGetSandboxOrganization(organizationID string) (*SandboxOrganization
 	if organizationID == "" {
 		return nil, false, errors.New("organization_id 不能为空")
 	}
+	if !utf8.ValidString(organizationID) || utf8.RuneCountInString(organizationID) > SandboxOrganizationIDMaxLength {
+		return nil, false, errors.New("organization_id 必须为有效 UTF-8，且不能超过 64 个字符")
+	}
 	organization, err := GetSandboxOrganizationByOrganizationID(organizationID)
 	if err == nil {
 		return organization, false, nil
@@ -64,6 +72,47 @@ func CreateOrGetSandboxOrganization(organizationID string) (*SandboxOrganization
 		return nil, false, err
 	}
 	return organization, true, nil
+}
+
+// CreateSandboxOrganizationToken serializes creation on the existing organization
+// row, including the first key. The write is deliberately the first transaction
+// statement: it acquires SQLite's writer lock before any read snapshot, and a row
+// lock on MySQL/PostgreSQL, held through the token and association commit.
+// Historical associations stay intact; only the token's soft deletion frees a slot.
+func CreateSandboxOrganizationToken(organizationID int, token *Token) (*SandboxOrgToken, error) {
+	relation := &SandboxOrgToken{SandboxOrganizationId: organizationID, CreatedTime: token.CreatedTime}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&SandboxOrganization{}).Where("id = ?", organizationID).
+			UpdateColumn("updated_time", gorm.Expr("updated_time"))
+		if result.Error != nil {
+			return result.Error
+		}
+		// MySQL may report zero affected rows for a no-op update. Check existence
+		// after the write instead of relying on RowsAffected across dialects.
+		var organization SandboxOrganization
+		if err := tx.First(&organization, organizationID).Error; err != nil {
+			return err
+		}
+		token.Name = organization.OrganizationID
+		var count int64
+		if err := tx.Model(&Token{}).Where("id IN (?)",
+			tx.Unscoped().Model(&SandboxOrgToken{}).Select("token_id").
+				Where("sandbox_organization_id = ?", organizationID)).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 {
+			return ErrSandboxOrganizationHasToken
+		}
+		if err := tx.Create(token).Error; err != nil {
+			return err
+		}
+		relation.TokenId = token.Id
+		return tx.Create(relation).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return relation, nil
 }
 
 func (relation *SandboxOrgToken) Insert() error {

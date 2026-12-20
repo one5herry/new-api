@@ -24,7 +24,6 @@ const (
 	defaultSandboxGroup = "sandbox"
 	sandboxChinaGroup   = "sandbox-China"
 	maxAmountUSD        = 1000000000
-	maxTokenNameLen     = 50
 )
 
 type sandboxOrganizationCreateRequest struct {
@@ -122,19 +121,6 @@ func validateSandboxExpiredTime(expiredTime int64) error {
 		return errors.New("expired_time 必须大于当前时间")
 	}
 	return nil
-}
-
-func sandboxTokenName(organizationID string, now time.Time) string {
-	timestamp := now.In(time.Local).Format("20060102150405")
-	name := organizationID + "-" + timestamp
-	if len(name) <= maxTokenNameLen {
-		return name
-	}
-	maxOrgLen := maxTokenNameLen - len(timestamp) - 1
-	if maxOrgLen < 1 {
-		maxOrgLen = 1
-	}
-	return organizationID[:maxOrgLen] + "-" + timestamp
 }
 
 func normalizeSandboxTokenGroup(rawGroup *string) (string, error) {
@@ -342,6 +328,7 @@ func AdjustSandboxTokenGift(c *gin.Context) {
 }
 
 func CreateSandboxToken(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	organizationID := strings.TrimSpace(c.Param("organization_id"))
 	if organizationID == "" {
 		common.ApiErrorMsg(c, "organization_id 不能为空")
@@ -426,7 +413,7 @@ func CreateSandboxToken(c *gin.Context) {
 		UserId:             sandboxUser.Id,
 		Key:                key,
 		Status:             common.TokenStatusEnabled,
-		Name:               sandboxTokenName(organizationID, time.Unix(now, 0)),
+		Name:               organization.OrganizationID,
 		CreatedTime:        now,
 		AccessedTime:       now,
 		ExpiredTime:        expiredTime,
@@ -446,28 +433,12 @@ func CreateSandboxToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	relation := model.SandboxOrgToken{
-		SandboxOrganizationId: organization.Id,
-	}
-
-	tx := model.DB.Begin()
-	if tx.Error != nil {
-		common.ApiError(c, tx.Error)
-		return
-	}
-	if err := tx.Create(&token).Error; err != nil {
-		tx.Rollback()
-		common.ApiError(c, err)
-		return
-	}
-	relation.TokenId = token.Id
-	relation.CreatedTime = now
-	if err := tx.Create(&relation).Error; err != nil {
-		tx.Rollback()
-		common.ApiError(c, err)
-		return
-	}
-	if err := tx.Commit().Error; err != nil {
+	relation, err := model.CreateSandboxOrganizationToken(organization.Id, &token)
+	if err != nil {
+		if errors.Is(err, model.ErrSandboxOrganizationHasToken) {
+			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "SANDBOX_ORGANIZATION_KEY_EXISTS"})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
