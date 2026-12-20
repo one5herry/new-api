@@ -192,31 +192,46 @@ func resolveAutomaticModelPricing(ctx context.Context, name string) error {
 		id = alias
 	}
 	views := make(map[string]PricingSourceView, 2)
-	errorsBySource := map[string]string{}
 	type sourceResult struct {
-		source string
-		view   PricingSourceView
-		err    error
+		view PricingSourceView
+		err  error
 	}
-	results := make(chan sourceResult, 2)
+	results := make(map[string]chan sourceResult, 2)
 	for _, source := range config.Sources {
-		go func() { view, err := LoadPricingSource(ctx, source); results <- sourceResult{source, view, err} }()
-	}
-	for range config.Sources {
-		result := <-results
-		views[result.source] = result.view
-		if result.err != nil {
-			errorsBySource[result.source] = result.err.Error()
-		}
+		result := make(chan sourceResult, 1)
+		results[source] = result
+		go func() { view, err := LoadPricingSource(ctx, source); result <- sourceResult{view, err} }()
 	}
 	var selected *PricingCandidate
 	var candidates []PricingCandidate
 	reason := "no exact source model ID matched"
 	status := "unmatched"
 	for _, source := range config.Sources {
-		if sourceErr := errorsBySource[source]; sourceErr != "" {
+		var result sourceResult
+		if selected == nil {
+			select {
+			case result = <-results[source]:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		} else {
+			// A complete higher-priority cache hit must not wait for a lower
+			// source outage. Retain lower candidates already in local cache.
+			select {
+			case result = <-results[source]:
+			default:
+				if publicPricingSources.mu.TryLock() {
+					if entry := publicPricingSources.entries[source]; entry != nil {
+						result.view = entry.view
+					}
+					publicPricingSources.mu.Unlock()
+				}
+			}
+		}
+		views[source] = result.view
+		if result.err != nil {
 			status = "source_failed"
-			reason = sourceErr
+			reason = result.err.Error()
 			continue
 		}
 		list := views[source].Candidates[id]

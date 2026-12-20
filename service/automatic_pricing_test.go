@@ -526,4 +526,36 @@ func TestAutomaticPricingManualRace(t *testing.T) {
 	_, err, _ = automaticPricingFlights.Do("preparing-first", func() (any, error) { return nil, resolveAutomaticModelPricing(context.Background(), "preparing-first") })
 	require.NoError(t, err)
 	assert.True(t, model.ModelPricingReady("preparing-first"))
+	// Lower-priority cold HTTP is deliberately blocked. A complete cached
+	// basellm expression must become effective before that source is released.
+	cache := publicPricingSources
+	require.NoError(t, db.Create(&model.Model{ModelName: "cached-first", NameRule: model.NameRuleExact}).Error)
+	cache.mu.Lock()
+	cache.entries["basellm"].view.Candidates["cached-first"] = []PricingCandidate{{Source: "basellm", ID: "cached-first", Expression: `tier("base", p * 2 + c * 7)`}}
+	delete(cache.entries, "models.dev")
+	cache.mu.Unlock()
+	require.NoError(t, db.Where("source = ?", "models.dev").Delete(&model.PricingSourceSnapshot{}).Error)
+	lowerStarted, lowerRelease := make(chan struct{}), make(chan struct{})
+	previousFetch := cache.fetch
+	cache.fetch = func(ctx context.Context, source string, req *http.Request) (*http.Response, error) {
+		if source == "models.dev" {
+			close(lowerStarted)
+			select {
+			case <-lowerRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return previousFetch(ctx, source, req)
+	}
+	job, jobCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer jobCancel()
+	result := make(chan error, 1)
+	go func() { result <- resolveAutomaticModelPricing(job, "cached-first") }()
+	<-lowerStarted
+	err = <-result
+	close(lowerRelease)
+	require.NoError(t, err, "cached priority price must not wait for lower source HTTP")
+	_, _ = cache.load(context.Background(), "models.dev")
+	assert.True(t, model.ModelPricingReady("cached-first"))
 }

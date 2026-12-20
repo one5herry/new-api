@@ -74,8 +74,10 @@ Ordinary HTTP/streaming, Realtime, fixed-response, and asynchronous task billing
 pass the readiness gate before charge calculation and reservation. The first
 call prefers a complete local price, then the committed DB snapshot and source
 cache. A cold source request is shared and the caller waits at most the configured
-source wait (default 1500 ms, maximum 3000 ms), following a separate bounded
-three-second DB confirmation. On timeout, absence, ambiguity or incompatibility,
+source wait. A complete higher-priority cached candidate is applied without
+waiting for a lower-priority source failure; available lower candidates remain
+visible in provenance. Source wait defaults to 1500 ms (maximum 3000 ms),
+following a separate bounded three-second DB confirmation. On timeout, absence, ambiguity or incompatibility,
 the request fails with `model_price_error` before upstream submission or funding.
 Background work continues. Self-use and `AcceptUnsetRatioModel` do not bypass this
 gate while automatic pricing is enabled. Turning it off restores their existing
