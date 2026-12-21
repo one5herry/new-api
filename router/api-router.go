@@ -309,6 +309,7 @@ func SetApiRouter(router *gin.Engine) {
 		sandboxRoute.Use(middleware.SandboxSecretAuth())
 		{
 			sandboxRoute.POST("/organizations", controller.CreateSandboxOrganization)
+			sandboxRoute.GET("/organizations/:organization_id/token-status", middleware.DisableCache(), controller.GetSandboxOrganizationTokenStatus)
 			sandboxRoute.POST("/organizations/:organization_id/tokens", controller.CreateSandboxToken)
 			sandboxRoute.PUT("/organizations/:organization_id/tokens/:token_id/gift-quota", controller.AdjustSandboxTokenGift)
 		}

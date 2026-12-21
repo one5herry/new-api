@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"net/http"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
@@ -264,6 +265,13 @@ type accessTokenRequestAudit struct {
 // authentication (for example, rate limiting). It does not grant authentication.
 func AccessTokenAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// This internal reconciliation read ignores dashboard credentials entirely,
+		// including their audit/cache side effects. SandboxSecretAuth remains the
+		// sole authority and runs before the organization is queried.
+		if c.Request.Method == http.MethodGet && c.FullPath() == "/api/sandbox/organizations/:organization_id/token-status" {
+			c.Next()
+			return
+		}
 		raw, present := authorizationToken(c.GetHeader("Authorization"))
 		if present {
 			_, internal, _ := service.ParseDashboardAccessToken(raw)

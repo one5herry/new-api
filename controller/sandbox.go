@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -233,6 +234,49 @@ func CreateSandboxOrganization(c *gin.Context) {
 		"created_time":    organization.CreatedTime,
 		"updated_time":    organization.UpdatedTime,
 	})
+}
+
+// GetSandboxOrganizationTokenStatus is a secret-only, read-only control-plane
+// query. Authentication runs before parameter validation or database access.
+func GetSandboxOrganizationTokenStatus(c *gin.Context) {
+	organizationID := c.Param("organization_id")
+	parsed, err := uuid.Parse(organizationID)
+	if err != nil || len(organizationID) != 36 || !strings.EqualFold(parsed.String(), organizationID) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "organization_id must be a hyphenated UUID"})
+		return
+	}
+	includeDeleted := false
+	query := c.Request.URL.Query()
+	if raw := query.Get("include_deleted"); query.Has("include_deleted") {
+		if raw != "true" && raw != "false" {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "include_deleted must be true or false"})
+			return
+		}
+		includeDeleted = raw == "true"
+	}
+	page, size := 1, 100
+	if raw := query.Get("p"); query.Has("p") {
+		page, err = strconv.Atoi(raw)
+		if err != nil || page < 1 || page > 1000000 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "p must be between 1 and 1000000"})
+			return
+		}
+	}
+	if raw := query.Get("size"); query.Has("size") {
+		size, err = strconv.Atoi(raw)
+		if err != nil || size < 1 || size > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "size must be between 1 and 100"})
+			return
+		}
+	}
+	result, err := model.GetSandboxOrganizationTokenStatus(organizationID, includeDeleted, page, size)
+	if err != nil {
+		// Driver errors may contain schema or query details; never treat them as
+		// absence and never return a raw database error from this endpoint.
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "sandbox token status query failed"})
+		return
+	}
+	common.ApiSuccess(c, result)
 }
 
 // AdjustSandboxTokenGift applies an organization-scoped gift balance change.

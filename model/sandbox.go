@@ -39,6 +39,75 @@ func GetSandboxOrganizationByOrganizationID(organizationID string) (*SandboxOrga
 	return &organization, nil
 }
 
+// SandboxTokenStatus is a reconciliation projection, never a Token or a key.
+// Nullable fields distinguish a dangling association from a real token.
+type SandboxTokenStatus struct {
+	TokenID         int     `json:"token_id"`
+	KeySuffix       string  `json:"key_suffix"`
+	Status          *int    `json:"status"`
+	CreatedTime     *int64  `json:"created_time"`
+	Group           *string `json:"group"`
+	Deleted         bool    `json:"deleted"`
+	RelationDeleted bool    `json:"relation_deleted"`
+	OwnerState      string  `json:"owner_state"`
+}
+
+type SandboxOrganizationTokenStatus struct {
+	Exists         bool                 `json:"exists"`
+	UndeletedCount int64                `json:"undeleted_count"`
+	Total          int64                `json:"total"`
+	Page           int                  `json:"p"`
+	Size           int                  `json:"size"`
+	Items          []SandboxTokenStatus `json:"items"`
+}
+
+// GetSandboxOrganizationTokenStatus only reads the authoritative associations.
+// Include deleted associations even by default, matching the creation occupancy
+// rule. Do not authenticate a token, recover it, or populate any token cache.
+func GetSandboxOrganizationTokenStatus(organizationID string, includeDeleted bool, page, size int) (*SandboxOrganizationTokenStatus, error) {
+	result := &SandboxOrganizationTokenStatus{Page: page, Size: size, Items: []SandboxTokenStatus{}}
+	query := DB.Table("sandbox_org_tokens AS r").
+		Joins("JOIN sandbox_organizations AS o ON o.id = r.sandbox_organization_id AND o.deleted_at IS NULL").
+		Joins("LEFT JOIN tokens AS t ON t.id = r.token_id").
+		Where("o.organization_id = ?", organizationID)
+	if !includeDeleted {
+		query = query.Where("t.deleted_at IS NULL")
+	}
+	var counts struct {
+		Total          int64
+		UndeletedCount int64
+	}
+	if err := query.Session(&gorm.Session{}).
+		Select("COUNT(*) AS total, COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS undeleted_count").
+		Scan(&counts).Error; err != nil {
+		return nil, err
+	}
+	result.Total = counts.Total
+	result.UndeletedCount = counts.UndeletedCount
+	result.Exists = counts.UndeletedCount > 0
+
+	length := "CHAR_LENGTH(t." + commonKeyCol + ")"
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		length = "LENGTH(t." + commonKeyCol + ")"
+	}
+	// Short or corrupt keys must not be returned in full, even as a suffix.
+	projection := "r.token_id, CASE WHEN " + length + " > 4 THEN SUBSTR(t." + commonKeyCol + ", " + length + " - 3, 4) ELSE '' END AS key_suffix, " +
+		"t.status, t.created_time, t." + commonGroupCol + " AS " + commonGroupCol + ", " +
+		"CASE WHEN t.deleted_at IS NULL THEN 0 ELSE 1 END AS deleted, " +
+		"CASE WHEN r.deleted_at IS NULL THEN 0 ELSE 1 END AS relation_deleted, " +
+		"CASE WHEN t.id IS NULL THEN 'missing_token' WHEN u.id IS NULL THEN 'missing_user' " +
+		"WHEN u.deleted_at IS NOT NULL THEN 'deleted_user' WHEN u.username <> 'sandbox' THEN 'non_sandbox' " +
+		"WHEN u.status <> ? THEN 'disabled_sandbox' ELSE 'sandbox' END AS owner_state"
+	if err := query.Session(&gorm.Session{}).
+		Joins("LEFT JOIN users AS u ON u.id = t.user_id").
+		Select(projection, common.UserStatusEnabled).
+		Order("r.token_id ASC, r.id ASC").Offset((page - 1) * size).Limit(size).
+		Scan(&result.Items).Error; err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func CreateOrGetSandboxOrganization(organizationID string) (*SandboxOrganization, bool, error) {
 	if organizationID == "" {
 		return nil, false, errors.New("organization_id 不能为空")

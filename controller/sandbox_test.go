@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -160,6 +161,7 @@ func newSandboxTestRouter() *gin.Engine {
 	secretRoute.Use(middleware.SandboxSecretAuth())
 	{
 		secretRoute.POST("/organizations", CreateSandboxOrganization)
+		secretRoute.GET("/organizations/:organization_id/token-status", middleware.DisableCache(), GetSandboxOrganizationTokenStatus)
 		secretRoute.POST("/organizations/:organization_id/tokens", CreateSandboxToken)
 		secretRoute.PUT("/organizations/:organization_id/tokens/:token_id/gift-quota", AdjustSandboxTokenGift)
 	}
@@ -1132,4 +1134,261 @@ func TestSandboxGiftControlPlaneAdjustment(t *testing.T) {
 
 	missingSecret := performSandboxRequest(t, router, http.MethodPut, path, gin.H{"operation_id": "no-secret", "mode": "set", "amount_usd": 1, "reason": "missing secret"}, nil)
 	assert.Equal(t, http.StatusUnauthorized, missingSecret.Code)
+}
+
+func TestSandboxOrganizationTokenStatus(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	user := seedSandboxUser(t)
+	headers := map[string]string{"X-Sandbox-Secret": common.SandboxSecret}
+	const prefix = "/api/sandbox/organizations/"
+	const missingID = "00000000-0000-4000-8000-000000000099"
+	empty := createSandboxOrganizationForTest(t, router, "00000000-0000-4000-8000-000000000098")
+	createSandboxOrganizationForTest(t, router, "00000000-0000-4000-8000-000000000097")
+	var version string
+	versionQuery := "SELECT VERSION()"
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	require.NoError(t, model.DB.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database engine: %s %s", common.MainDatabaseType(), version)
+
+	type statusCase struct {
+		name, key, suffix string
+		status            int
+		expired           int64
+		quota             int
+		deleted           bool
+		organization      string
+		tokenID           int
+	}
+	cases := []statusCase{
+		{name: "normal", key: "fixture-normal-1234", suffix: "1234", status: common.TokenStatusEnabled, expired: -1, quota: 20},
+		{name: "disabled", key: "fixture-disabled-5678", suffix: "5678", status: common.TokenStatusDisabled, expired: -1, quota: 20},
+		{name: "expired", key: "fixture-expired-9012", suffix: "9012", status: common.TokenStatusExpired, expired: 1, quota: 20},
+		{name: "exhausted", key: "fixture-exhausted-3456", suffix: "3456", status: common.TokenStatusExhausted, expired: -1},
+		{name: "enabled but past expiry", key: "fixture-stale-status-7890", suffix: "7890", status: common.TokenStatusEnabled, expired: 1},
+		{name: "deleted", key: "fixture-deleted-1111", suffix: "1111", status: common.TokenStatusEnabled, expired: -1, deleted: true},
+		{name: "empty key", key: "", suffix: "", status: common.TokenStatusEnabled, expired: -1},
+		{name: "short key", key: "abc", suffix: "", status: common.TokenStatusDisabled, expired: -1},
+		{name: "four character key", key: "abcd", suffix: "", status: common.TokenStatusEnabled, expired: -1},
+		{name: "unicode suffix", key: "fixture-组界末号", suffix: "组界末号", status: common.TokenStatusEnabled, expired: -1},
+	}
+	for i := range cases {
+		tc := &cases[i]
+		tc.organization = fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1)
+		org := createSandboxOrganizationForTest(t, router, tc.organization)
+		token := model.Token{UserId: user.Id, Key: tc.key, Name: "legacy timestamp name", Status: tc.status,
+			CreatedTime: 1700000000, AccessedTime: 1700000010, ExpiredTime: tc.expired, RemainQuota: tc.quota,
+			UsedQuota: 7, GiftQuota: 9, GiftUsedQuota: 3, GiftGeneration: 5, Group: "sandbox-China", ModelLimits: "private-model"}
+		require.NoError(t, model.DB.Create(&token).Error)
+		tc.tokenID = token.Id
+		require.NoError(t, model.DB.Create(&model.SandboxOrgToken{SandboxOrganizationId: org.ID, TokenId: token.Id}).Error)
+		if tc.deleted {
+			require.NoError(t, model.DB.Delete(&token).Error)
+		}
+	}
+	// A matching name is never authority; another organization's association is
+	// not considered even if its token has exactly the requested name.
+	for _, orgID := range []string{missingID, empty.OrganizationID, cases[0].organization} {
+		key := "fixture-unrelated-" + orgID
+		token := model.Token{UserId: user.Id, Key: key, Name: orgID, Status: common.TokenStatusEnabled}
+		require.NoError(t, model.DB.Create(&token).Error)
+		if orgID == cases[0].organization {
+			require.NoError(t, model.DB.Create(&model.SandboxOrgToken{SandboxOrganizationId: empty.ID, TokenId: token.Id}).Error)
+		}
+	}
+
+	// Compare persisted non-secret fields before and after all reads, including
+	// quotas, gift generation, access timestamps, deletion and associations.
+	var beforeTokens, afterTokens []model.Token
+	var beforeOrganizations, afterOrganizations []model.SandboxOrganization
+	var beforeRelations, afterRelations []model.SandboxOrgToken
+	var beforeUsers, afterUsers []model.User
+	require.NoError(t, model.DB.Unscoped().Omit("key").Order("id").Find(&beforeTokens).Error)
+	require.NoError(t, model.DB.Unscoped().Order("id").Find(&beforeOrganizations).Error)
+	require.NoError(t, model.DB.Unscoped().Order("id").Find(&beforeRelations).Error)
+	require.NoError(t, model.DB.Unscoped().Omit("password", "access_token").Order("id").Find(&beforeUsers).Error)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, includeDeleted := range []bool{false, true} {
+				target := prefix + tc.organization + "/token-status?include_deleted=" + strconv.FormatBool(includeDeleted)
+				recorder := performSandboxRequest(t, router, http.MethodGet, target, nil, headers)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+				response := decodeSandboxResponse(t, recorder)
+				require.True(t, response.Success)
+				var data model.SandboxOrganizationTokenStatus
+				require.NoError(t, common.Unmarshal(response.Data, &data))
+				assert.Equal(t, !tc.deleted, data.Exists)
+				assert.EqualValues(t, map[bool]int{true: 0, false: 1}[tc.deleted], data.UndeletedCount)
+				if tc.deleted && !includeDeleted {
+					assert.Empty(t, data.Items)
+					assert.Zero(t, data.Total)
+					continue
+				}
+				require.Len(t, data.Items, 1)
+				item := data.Items[0]
+				assert.Equal(t, tc.tokenID, item.TokenID)
+				assert.Equal(t, tc.suffix, item.KeySuffix)
+				require.NotNil(t, item.Status)
+				assert.Equal(t, tc.status, *item.Status)
+				require.NotNil(t, item.CreatedTime)
+				assert.EqualValues(t, 1700000000, *item.CreatedTime)
+				require.NotNil(t, item.Group)
+				assert.Equal(t, "sandbox-China", *item.Group)
+				assert.Equal(t, tc.deleted, item.Deleted)
+				assert.False(t, item.RelationDeleted)
+				assert.Equal(t, "sandbox", item.OwnerState)
+				var fields map[string]any
+				require.NoError(t, common.Unmarshal(response.Data, &fields))
+				assert.Len(t, fields, 6)
+				row := fields["items"].([]any)[0].(map[string]any)
+				assert.Len(t, row, 8)
+				for _, name := range []string{"token_id", "key_suffix", "status", "created_time", "group", "deleted", "relation_deleted", "owner_state"} {
+					assert.Contains(t, row, name)
+				}
+				if tc.key != "" {
+					assert.NotContains(t, recorder.Body.String(), tc.key)
+				}
+				assert.NotContains(t, recorder.Body.String(), common.SandboxSecret)
+				assert.NotContains(t, recorder.Body.String(), "private-model")
+			}
+		})
+	}
+	for _, organizationID := range []string{missingID, "00000000-0000-4000-8000-000000000097"} {
+		response := decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodGet, prefix+organizationID+"/token-status", nil, headers))
+		require.True(t, response.Success)
+		assert.JSONEq(t, `{"exists":false,"undeleted_count":0,"total":0,"p":1,"size":100,"items":[]}`, string(response.Data))
+	}
+	require.NoError(t, model.DB.Unscoped().Order("id").Find(&afterOrganizations).Error)
+	assert.Equal(t, beforeOrganizations, afterOrganizations)
+	require.NoError(t, model.DB.Unscoped().Omit("key").Order("id").Find(&afterTokens).Error)
+	require.NoError(t, model.DB.Unscoped().Order("id").Find(&afterRelations).Error)
+	require.NoError(t, model.DB.Unscoped().Omit("password", "access_token").Order("id").Find(&afterUsers).Error)
+	assert.Equal(t, beforeTokens, afterTokens)
+	assert.Equal(t, beforeRelations, afterRelations)
+	assert.Equal(t, beforeUsers, afterUsers)
+
+	for _, suffix := range []string{"not-a-uuid/token-status", "1/token-status", "00000000000040008000000000000001/token-status",
+		cases[0].organization + "/token-status?include_deleted=yes", cases[0].organization + "/token-status?include_deleted=",
+		cases[0].organization + "/token-status?p=0", cases[0].organization + "/token-status?p=1000001",
+		cases[0].organization + "/token-status?size=101", cases[0].organization + "/token-status?size=no"} {
+		recorder := performSandboxRequest(t, router, http.MethodGet, prefix+suffix, nil, headers)
+		assert.Equal(t, http.StatusBadRequest, recorder.Code, suffix)
+		assert.False(t, decodeSandboxResponse(t, recorder).Success)
+	}
+	// A failed database never masquerades as an absent organization. Missing or
+	// wrong secrets must be rejected even with an invalid UUID and broken DB.
+	originalDB := model.DB
+	brokenDB, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "empty.db")), &gorm.Config{})
+	require.NoError(t, err)
+	model.DB = brokenDB
+	defer func() { model.DB = originalDB }()
+	connection, err := brokenDB.DB()
+	require.NoError(t, err)
+	defer connection.Close()
+	for _, secret := range []string{"", "wrong-secret"} {
+		for _, organizationID := range []string{cases[0].organization, missingID, "invalid"} {
+			recorder := performSandboxRequest(t, router, http.MethodGet, prefix+organizationID+"/token-status", nil,
+				map[string]string{"X-Sandbox-Secret": secret, "Authorization": "Bearer sk-tenant-key"})
+			assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+			assert.JSONEq(t, `{"success":false,"message":"invalid sandbox secret"}`, recorder.Body.String())
+		}
+	}
+	recorder := performSandboxRequest(t, router, http.MethodGet, prefix+missingID+"/token-status", nil, headers)
+	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+	assert.JSONEq(t, `{"success":false,"message":"sandbox token status query failed"}`, recorder.Body.String())
+}
+
+func TestSandboxOrganizationTokenStatusHistory(t *testing.T) {
+	setupSandboxControllerTest(t)
+	router := newSandboxTestRouter()
+	user := seedSandboxUser(t)
+	organization := createSandboxOrganizationForTest(t, router, "ABCDEF00-0000-4000-8000-000000000001")
+	headers := map[string]string{"X-Sandbox-Secret": common.SandboxSecret}
+	other := model.User{Username: "ordinary", AffCode: "ordinary", Status: common.UserStatusEnabled}
+	deletedUser := model.User{Username: "old-sandbox", AffCode: "old-sandbox", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&other).Error)
+	require.NoError(t, model.DB.Create(&deletedUser).Error)
+	require.NoError(t, model.DB.Delete(&deletedUser).Error)
+	var ids []int
+	for i, owner := range []int{user.Id, other.Id, deletedUser.Id, 987654} {
+		token := model.Token{UserId: owner, Key: fmt.Sprintf("fixture-history-%d-6789", i), Status: common.TokenStatusDisabled, Name: "old-timestamp-name"}
+		require.NoError(t, model.DB.Create(&token).Error)
+		ids = append(ids, token.Id)
+		relation := model.SandboxOrgToken{SandboxOrganizationId: organization.ID, TokenId: token.Id}
+		require.NoError(t, model.DB.Create(&relation).Error)
+		if i == 0 {
+			require.NoError(t, model.DB.Delete(&relation).Error)
+		}
+		if i == 1 {
+			require.NoError(t, model.DB.Delete(&token).Error)
+		}
+	}
+	const orphanID = 999999
+	require.NoError(t, model.DB.Create(&model.SandboxOrgToken{SandboxOrganizationId: organization.ID, TokenId: orphanID}).Error)
+	base := "/api/sandbox/organizations/" + organization.OrganizationID + "/token-status"
+	for _, includeDeleted := range []bool{false, true} {
+		var returned []model.SandboxTokenStatus
+		for page := 1; page <= 6; page++ {
+			target := fmt.Sprintf("%s?include_deleted=%t&p=%d&size=1", base, includeDeleted, page)
+			recorder := performSandboxRequest(t, router, http.MethodGet, target, nil, headers)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			response := decodeSandboxResponse(t, recorder)
+			require.True(t, response.Success)
+			var data model.SandboxOrganizationTokenStatus
+			require.NoError(t, common.Unmarshal(response.Data, &data))
+			assert.True(t, data.Exists, "later pages still report global existence")
+			assert.EqualValues(t, 3, data.UndeletedCount, "historical conflicts must remain visible on every page")
+			wantTotal := int64(4)
+			if includeDeleted {
+				wantTotal++
+			}
+			assert.Equal(t, wantTotal, data.Total)
+			returned = append(returned, data.Items...)
+		}
+		wantIDs := []int{ids[0], ids[2], ids[3], orphanID}
+		wantOwners := []string{"sandbox", "deleted_user", "missing_user", "missing_token"}
+		if includeDeleted {
+			wantIDs = []int{ids[0], ids[1], ids[2], ids[3], orphanID}
+			wantOwners = []string{"sandbox", "non_sandbox", "deleted_user", "missing_user", "missing_token"}
+		}
+		require.Len(t, returned, len(wantIDs))
+		for i := range returned {
+			assert.Equal(t, wantIDs[i], returned[i].TokenID)
+			assert.Equal(t, wantOwners[i], returned[i].OwnerState)
+		}
+		assert.True(t, returned[0].RelationDeleted)
+		orphan := returned[len(returned)-1]
+		assert.Nil(t, orphan.Status)
+		assert.Nil(t, orphan.CreatedTime)
+		assert.Nil(t, orphan.Group)
+		assert.Empty(t, orphan.KeySuffix)
+	}
+	// Disabled sandbox owners remain inspectable without token authentication.
+	require.NoError(t, model.DB.Model(&user).Update("status", common.UserStatusDisabled).Error)
+	response := decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodGet, base, nil, headers))
+	var data model.SandboxOrganizationTokenStatus
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+	assert.Equal(t, "disabled_sandbox", data.Items[0].OwnerState)
+	// Deleted organizations follow the existing scoped lookup: no visible data.
+	require.NoError(t, model.DB.Delete(&model.SandboxOrganization{}, organization.ID).Error)
+	response = decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodGet, base+"?include_deleted=true", nil, headers))
+	require.True(t, response.Success)
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+	assert.False(t, data.Exists)
+	assert.Empty(t, data.Items)
+	orphanOrganization := createSandboxOrganizationForTest(t, router, "00000000-0000-4000-8000-000000000088")
+	require.NoError(t, model.DB.Create(&model.SandboxOrgToken{SandboxOrganizationId: orphanOrganization.ID, TokenId: orphanID + 1}).Error)
+	response = decodeSandboxResponse(t, performSandboxRequest(t, router, http.MethodGet,
+		"/api/sandbox/organizations/"+orphanOrganization.OrganizationID+"/token-status", nil, headers))
+	require.True(t, response.Success)
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+	assert.False(t, data.Exists)
+	assert.Zero(t, data.UndeletedCount)
+	assert.EqualValues(t, 1, data.Total)
+	require.Len(t, data.Items, 1)
+	assert.Equal(t, "missing_token", data.Items[0].OwnerState)
 }

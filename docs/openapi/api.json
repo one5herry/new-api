@@ -5650,6 +5650,229 @@
           }
         ]
       }
+    },
+    "/api/sandbox/organizations/{organization_id}/token-status": {
+      "get": {
+        "summary": "内部按租户UUID查询Key状态（只读异常对账）",
+        "tags": [
+          "沙盒"
+        ],
+        "security": [
+          {
+            "SandboxSecret": []
+          }
+        ],
+        "description": "先复用X-Sandbox-Secret专属鉴权再校验和查询；普通Key、PAT和管理员会话不能替代，额外Authorization被忽略且不触发PAT缓存/审计写回。只沿真实组织关联，绝不按name推断。UUID接受36字符带连字符大小写形式，原样按既有组织查找规则查询，不改变旧注册接口或存量标识；调用方使用登记时同一大小写，大小写等价依赖现有DB排序规则。默认排除软删除Token但保留软删除关联；include_deleted=true显示删除历史。exists/undeleted_count跨页且只统计实际未软删除Token，用户异常仍占位；不代表可调用。孤立关联可见且状态/创建时间/组为null，不计存在；删除组织同不存在。稳定按token_id、关联id升序，调用方按total翻页；计数与列表为独立只读查询，并发变更需复查。不读取完整key到应用，短于等于4字符不回显，其他仅末4字符。只返回白名单，绝无余额/模型限制或凭据，不更新配额、状态、访问时间、组织更新时间、赠金代次，不创建/恢复或写Token缓存，成功响应no-store。",
+        "parameters": [
+          {
+            "name": "organization_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "description": "调用方租户UUID，对应organization_id，非数据库数字id；大小写原样查询"
+          },
+          {
+            "name": "include_deleted",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "仅接受true/false；包含Token软删除历史，不改变exists"
+          },
+          {
+            "name": "p",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "default": 1
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功，空结果与非空结果结构一致",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "no-store, no-cache, must-revalidate, private, max-age=0"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/SandboxOrganizationTokenStatus"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "examples": {
+                  "normal": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "exists": true,
+                        "undeleted_count": 1,
+                        "total": 1,
+                        "p": 1,
+                        "size": 100,
+                        "items": [
+                          {
+                            "token_id": 101,
+                            "key_suffix": "x7Q9",
+                            "status": 1,
+                            "created_time": 1780675200,
+                            "group": "sandbox",
+                            "deleted": false,
+                            "relation_deleted": false,
+                            "owner_state": "sandbox"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "absent": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "exists": false,
+                        "undeleted_count": 0,
+                        "total": 0,
+                        "p": 1,
+                        "size": 100,
+                        "items": []
+                      }
+                    }
+                  },
+                  "disabled": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "exists": true,
+                        "undeleted_count": 1,
+                        "total": 1,
+                        "p": 1,
+                        "size": 100,
+                        "items": [
+                          {
+                            "token_id": 101,
+                            "key_suffix": "x7Q9",
+                            "status": 2,
+                            "created_time": 1780675200,
+                            "group": "sandbox",
+                            "deleted": false,
+                            "relation_deleted": false,
+                            "owner_state": "sandbox"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "historical_conflict": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "exists": true,
+                        "undeleted_count": 2,
+                        "total": 2,
+                        "p": 1,
+                        "size": 100,
+                        "items": [
+                          {
+                            "token_id": 101,
+                            "key_suffix": "x7Q9",
+                            "status": 2,
+                            "created_time": 1780675200,
+                            "group": "sandbox",
+                            "deleted": false,
+                            "relation_deleted": true,
+                            "owner_state": "sandbox"
+                          },
+                          {
+                            "token_id": 102,
+                            "key_suffix": "k8P2",
+                            "status": 1,
+                            "created_time": 1780675300,
+                            "group": "sandbox-China",
+                            "deleted": false,
+                            "relation_deleted": false,
+                            "owner_state": "sandbox"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "deleted_history": {
+                    "value": {
+                      "success": true,
+                      "message": "",
+                      "data": {
+                        "exists": false,
+                        "undeleted_count": 0,
+                        "total": 1,
+                        "p": 1,
+                        "size": 100,
+                        "items": [
+                          {
+                            "token_id": 101,
+                            "key_suffix": "x7Q9",
+                            "status": 1,
+                            "created_time": 1780675200,
+                            "group": "sandbox",
+                            "deleted": true,
+                            "relation_deleted": false,
+                            "owner_state": "sandbox"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "通过Secret后参数非法"
+          },
+          "401": {
+            "description": "Secret缺失或错误，统一消息，不查组织或泄漏其存在性"
+          },
+          "500": {
+            "description": "数据库失败，success=false，固定sandbox token status query failed，绝不伪装不存在"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6287,6 +6510,109 @@
           },
           "deleted": {
             "type": "boolean"
+          }
+        }
+      },
+      "SandboxTokenStatusItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "token_id",
+          "key_suffix",
+          "status",
+          "created_time",
+          "group",
+          "deleted",
+          "relation_deleted",
+          "owner_state"
+        ],
+        "properties": {
+          "token_id": {
+            "type": "integer",
+            "description": "真实关联中的 Token ID；孤立关联仍保留此 ID"
+          },
+          "key_suffix": {
+            "type": "string",
+            "maxLength": 4,
+            "description": "末4字符；空或不超过4字符的异常Key返回空串，避免完整披露"
+          },
+          "status": {
+            "type": "integer",
+            "nullable": true,
+            "description": "原始持久化值：1启用、2禁用、3过期、4耗尽；不是当前可调用性判断；孤立关联为null"
+          },
+          "created_time": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Unix秒；孤立关联为null"
+          },
+          "group": {
+            "type": "string",
+            "nullable": true
+          },
+          "deleted": {
+            "type": "boolean",
+            "description": "Token自身软删除"
+          },
+          "relation_deleted": {
+            "type": "boolean",
+            "description": "历史关联自身软删除，仍参与查询"
+          },
+          "owner_state": {
+            "type": "string",
+            "enum": [
+              "sandbox",
+              "disabled_sandbox",
+              "deleted_user",
+              "non_sandbox",
+              "missing_user",
+              "missing_token"
+            ]
+          }
+        }
+      },
+      "SandboxOrganizationTokenStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "exists",
+          "undeleted_count",
+          "total",
+          "p",
+          "size",
+          "items"
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean",
+            "description": "真实关联下有未软删除Token，包含用户归属异常，不保证可调用"
+          },
+          "undeleted_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "跨所有页的未软删除Token数；大于1表示历史多Key冲突"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "按include_deleted过滤后的全部关联数，含孤立关联"
+          },
+          "p": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SandboxTokenStatusItem"
+            }
           }
         }
       }

@@ -1,6 +1,6 @@
 ## 沙盒组织与 API Key 接口文档
 
-本文档定义 6 个沙盒相关接口，并附带联调测试 `curl` 示例。
+本文档定义沙盒相关接口，并附带联调测试 `curl` 示例。
 
 ### 设计范围
 
@@ -14,17 +14,17 @@
 ### 联调环境
 
 - Base URL：`https://hk.apitoken.ai`
-- 固定请求头：`X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf`
-- 当前实现中，这 6 个沙盒接口不受应用内请求限流影响
+- 固定请求头：`X-Sandbox-Secret: <SANDBOX_SECRET>`
+- 当前实现中，这些沙盒接口不受应用内请求限流影响
 
 ### 鉴权约定
 
 #### 1. 内部接口：专用 Secret
 
-用于接口 `1` 和 `3`。
+用于接口 `1`、`3`、赠金控制面和组织 Key 状态对账接口。
 
 ```http
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 说明：
@@ -38,7 +38,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 说明：
@@ -187,7 +187,7 @@ POST /api/sandbox/organizations
 ### 鉴权方式
 
 ```http
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 ### 请求体
@@ -252,7 +252,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ```bash
 curl -X POST "https://hk.apitoken.ai/api/sandbox/organizations" \
   -H "Content-Type: application/json" \
-  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf" \
+  -H "X-Sandbox-Secret: <SANDBOX_SECRET>" \
   -d '{
     "organization_id": "org-123456"
   }'
@@ -274,7 +274,7 @@ PUT /api/sandbox/token/self
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 ### 请求体
@@ -347,7 +347,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 curl -X PUT "https://hk.apitoken.ai/api/sandbox/token/self" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-xxxxxxxx" \
-  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf" \
+  -H "X-Sandbox-Secret: <SANDBOX_SECRET>" \
   -d '{
     "remain_amount_usd": 5.0,
     "expired_time": 1783267200
@@ -369,7 +369,7 @@ POST /api/sandbox/organizations/:organization_id/tokens
 ### 鉴权方式
 
 ```http
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 ### 请求体
@@ -486,7 +486,7 @@ org-123456
 ```bash
 curl -X POST "https://hk.apitoken.ai/api/sandbox/organizations/org-123456/tokens" \
   -H "Content-Type: application/json" \
-  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf" \
+  -H "X-Sandbox-Secret: <SANDBOX_SECRET>" \
   -d '{
     "remain_amount_usd": 8.5,
     "expired_time": 1783267200,
@@ -510,7 +510,7 @@ DELETE /api/sandbox/token/self
 
 ```http
 Authorization: Bearer sk-xxxxxxxx
-X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
+X-Sandbox-Secret: <SANDBOX_SECRET>
 ```
 
 ### 处理规则
@@ -546,7 +546,7 @@ X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf
 ```bash
 curl -X DELETE "https://hk.apitoken.ai/api/sandbox/token/self" \
   -H "Authorization: Bearer sk-xxxxxxxx" \
-  -H "X-Sandbox-Secret: gkmBHwR7EXHtzukrEjtf"
+  -H "X-Sandbox-Secret: <SANDBOX_SECRET>"
 ```
 
 ---
@@ -930,7 +930,7 @@ curl -X PUT "$BASE_URL/api/sandbox/organizations/$ORG_ID/tokens/42/gift-quota" \
 
 ```bash
 BASE_URL="https://hk.apitoken.ai"
-SECRET="gkmBHwR7EXHtzukrEjtf"
+SECRET="<SANDBOX_SECRET>"
 ORG_ID="org-123456"
 SANDBOX_KEY="sk-替换成实际返回的key"
 ```
@@ -1039,6 +1039,7 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 | 接口       | 方法       | 路径                                                   | 鉴权                             |
 | -------- | -------- | ---------------------------------------------------- | ------------------------------ |
 | 沙盒组织创建   | `POST`   | `/api/sandbox/organizations`                         | `X-Sandbox-Secret`             |
+| 组织 Key 状态对账 | `GET` | `/api/sandbox/organizations/:organization_id/token-status` | `X-Sandbox-Secret` |
 | 指定 Key 赠金调整 | `PUT` | `/api/sandbox/organizations/:organization_id/tokens/:token_id/gift-quota` | `X-Sandbox-Secret` |
 | Key 配置修改 | `PUT`    | `/api/sandbox/token/self`                            | `Authorization: Bearer sk-...` + `X-Sandbox-Secret` |
 | Key 创建   | `POST`   | `/api/sandbox/organizations/:organization_id/tokens` | `X-Sandbox-Secret`             |
@@ -1056,3 +1057,100 @@ curl "$BASE_URL/api/sandbox/usage/token/" \
 - 接口 `5` 只查当前 Key 自己的消费日志
 - 接口 `5` 支持独立的明细时间段和总用量统计时间段
 - 接口 `6` 只查当前 Key 自己的余额与累计已用额度，金额单位为 USD
+
+
+## 组织 Key 状态内部对账接口（只读）
+
+```http
+GET /api/sandbox/organizations/:organization_id/token-status
+X-Sandbox-Secret: <SANDBOX_SECRET>
+```
+
+仅供网关内部管理服务异常对账，使用已有 `SandboxSecretAuth` 和同一个管理 Secret。
+生产调用应使用 HTTPS 和内部网络访问控制；Secret 放在请求头，不放在 URL。
+普通租户 Key、PAT、管理员登录会话均不能替代 Secret；本接口忽略额外携带的
+`Authorization`，跳过面板 PAT 查找、缓存和审计写回。先校验 Secret，之后才验证
+参数和查询组织；缺失/错误均为相同 `401`，不泄漏组织是否存在。
+
+### 参数与组织标识
+
+- `organization_id` 是调用方租户 UUID，即已登记的 `sandbox_organizations.organization_id`，不是数字主键 `id`。
+- 仅本新接口要求 36 字符、带连字符的 UUID（`8-4-4-4-12` 十六进制）；大小写均接受，不接受空白、花括号、URN 或无连字符形式。不限制 UUID 版本。
+- 校验后直接用原始字符串按既有 `organization_id = ?` 规则查找，不改写存量标识，不转小写。调用方应使用登记时相同的大小写；大小写是否等价沿用数据库已有排序规则（例如 MySQL 默认可能不敏感、SQLite/PostgreSQL 通常敏感），不新增跨库大小写等价保证。
+- 组织注册及旧创建接口仍接受原有 1–64 字符标识，本接口不会修改其格式限制，也不会自动迁移非 UUID 的历史组织。
+- `include_deleted`：可选，严格为 `true` 或 `false`，默认 `false`；控制是否包含 Token 自身软删除历史。
+- `p`：页码，默认 `1`，范围 `1–1000000`；`size`：每页条数，默认 `100`，范围 `1–100`。非法或显式空参数返回 `400`。
+
+```bash
+curl --get 'https://gateway.example.com/api/sandbox/organizations/3e846f02-14f3-42c3-9b87-1c6e40000001/token-status' \
+  -H 'X-Sandbox-Secret: <SANDBOX_SECRET>' \
+  --data-urlencode 'include_deleted=false' \
+  --data-urlencode 'p=1' --data-urlencode 'size=100'
+```
+
+### 响应与历史语义
+
+顶层 `data` 的固定字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `exists` | 真实组织关联下存在至少一个未软删除的 Token，不等于可调用或可计费 |
+| `undeleted_count` | 跨全部页的未软删除 Token 数量；大于 `1` 明确表示历史多 Key 冲突，不会静默挑最新一把 |
+| `total` | 当前 `include_deleted` 过滤下的全部关联数，含孤立关联，用于翻页；不受当前页大小影响 |
+| `p` / `size` | 实际页码与页大小 |
+| `items` | 按 `token_id`、关联 `id` 升序排列的白名单列表；空页为 `[]` |
+
+每个 item 只含：`token_id`、`key_suffix`、原始 `status`、`created_time`、`group`、
+`deleted`、`relation_deleted`、`owner_state`。`created_time` 为 Unix 秒。
+`key_suffix` 仅为数据库内截取的末 4 个字符；空 Key 或长度不超过 4 字符的异常
+Key 一律返回空字符串，防止短 Key 被完整披露。不会在应用中取回完整 Key。
+
+- `status` 原样返回持久化值：`1` 启用、`2` 禁用、`3` 过期、`4` 耗尽；不会为查询重新计算或更新状态。`status=1` 不保证可调用：时间已过期、余额耗尽或用户不可用可能尚未反映在该值中。
+- `deleted` 单独标记 Token 软删除，不与原始 `status` 混淆。默认不返回这些 Token；`include_deleted=true` 返回历史，但不把已删除 Token 计入 `exists` / `undeleted_count`。
+- 历史关联即使自身已软删除仍参与查询，保持旧创建接口占位规则一致；`relation_deleted=true` 明确标记。
+- `owner_state` 为 `sandbox`、`disabled_sandbox`、`deleted_user`、`non_sandbox`、`missing_user` 或 `missing_token`。归属异常照实呈现，不冒充正常 sandbox Key；未删除 Token 即使用户异常仍计入存在与占位数量，不代表可用。
+- 孤立关联保留 `token_id`，`owner_state=missing_token`，`status` / `created_time` / `group` 为 `null`、`key_suffix=""`、`deleted=false`；不计入未删除数量，不伪造 Token。
+- 组织不存在、组织自身已软删除或未建 Key 都正常返回 `exists=false`、空列表；仅存在孤立关联时 `exists=false` 但返回异常项；仅有软删除 Key 时默认空列表，开启历史选项后可见。
+- 只沿 `sandbox_organizations` → `sandbox_org_tokens` → `tokens` 定位，不按 `token.name` 推断；同名普通 Key 或其他组织 Key 不会混入。
+- `exists` / `undeleted_count` 始终跨页；调用方须按 `total` 读取后续页。并发写入时计数与列表是两次独立只读查询，可能观察到变更，应重新读取核对；接口不加写锁或修复数据。
+
+正常示例（包含 Key ID）：
+
+```json
+{"success":true,"message":"","data":{"exists":true,"undeleted_count":1,"total":1,"p":1,"size":100,"items":[{"token_id":101,"key_suffix":"x7Q9","status":1,"created_time":1780675200,"group":"sandbox","deleted":false,"relation_deleted":false,"owner_state":"sandbox"}]}}
+```
+
+组织不存在或未建 Key：
+
+```json
+{"success":true,"message":"","data":{"exists":false,"undeleted_count":0,"total":0,"p":1,"size":100,"items":[]}}
+```
+
+禁用 Key（仍然存在）：
+
+```json
+{"success":true,"message":"","data":{"exists":true,"undeleted_count":1,"total":1,"p":1,"size":100,"items":[{"token_id":101,"key_suffix":"x7Q9","status":2,"created_time":1780675200,"group":"sandbox","deleted":false,"relation_deleted":false,"owner_state":"sandbox"}]}}
+```
+
+历史多 Key，正常未删除数直接暴露异常：
+
+```json
+{"success":true,"message":"","data":{"exists":true,"undeleted_count":2,"total":2,"p":1,"size":100,"items":[{"token_id":101,"key_suffix":"x7Q9","status":2,"created_time":1780675200,"group":"sandbox","deleted":false,"relation_deleted":true,"owner_state":"sandbox"},{"token_id":102,"key_suffix":"k8P2","status":1,"created_time":1780675300,"group":"sandbox-China","deleted":false,"relation_deleted":false,"owner_state":"sandbox"}]}}
+```
+
+仅有软删除历史（`include_deleted=true`）：
+
+```json
+{"success":true,"message":"","data":{"exists":false,"undeleted_count":0,"total":1,"p":1,"size":100,"items":[{"token_id":101,"key_suffix":"x7Q9","status":1,"created_time":1780675200,"group":"sandbox","deleted":true,"relation_deleted":false,"owner_state":"sandbox"}]}}
+```
+
+数据库失败返回 `500`、`success=false`、固定消息 `sandbox token status query failed`，
+不会伪装成 `exists=false`，不包含原始 SQL/驱动错误。所有成功响应设置 `Cache-Control: no-store`。
+接口没有任何业务写路径，不修改额度、状态、`accessed_time`、`updated_time`、
+`gift_generation`，不创建/恢复 Token，不做 Token 认证或缓存写回。不返回明文 Key、
+Authorization、Secret、余额、模型限制或完整 Token/SQL 行；不自动修复异常数据。
+
+安全依据：OWASP ASVS 5.0.0 的 v5.0.0-8.2.1、8.2.2、8.2.3、8.3.1，
+以及 Authentication / Session Management Cheat Sheet 的服务端鉴权、凭据隔离、
+通用失败响应、敏感数据缓存与日志保护指导。沿用已有共享 Secret 机制和限流豁免，
+不声称全系统 ASVS 合规；生产网络隔离、TLS、Secret 管理及入口层防滥用由部署方保障。
